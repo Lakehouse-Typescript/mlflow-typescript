@@ -1,0 +1,62 @@
+{
+  "name": "mlflow-typescript",
+  "version": "0.1.0",
+  "description": "A standalone TypeScript MLflow platform with experiment tracking, model serving, GenAI workflows, AI Gateway, a REST server, web UI, and client SDK.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "bin": {
+    "mlflow-ts": "./dist/cli.js"
+  },
+  "files": [
+    "dist/",
+    "examples/",
+    "README.md",
+    "ROADMAP.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "start": "node dist/cli.js server",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/mssql": "^12.3.2",
+    "@types/node": "^24.19.4",
+    "@types/pg": "^8.23.1",
+    "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1189.0",
+    "@aws-sdk/lib-storage": "^3.1189.0",
+    "@aws-sdk/s3-request-presigner": "^3.1189.0",
+    "@azure/identity": "^4.14.1",
+    "@azure/storage-blob": "^12.34.0",
+    "@fastify/multipart": "^10.1.10",
+    "@google-cloud/storage": "^9.0.0",
+    "better-sqlite3": "^13.2.0",
+    "fastify": "^5.12.9",
+    "hyparquet": "^1.35.1",
+    "hyparquet-compressors": "^1.1.5",
+    "hyparquet-writer": "^0.18.9",
+    "mssql": "^12.8.4",
+    "mysql2": "^3.26.6",
+    "pg": "^8.23.1",
+    "pip-requirements-js": "^1.0.3",
+    "sharp": "^0.35.6",
+    "systeminformation": "^6.0.2",
+    "tar": "^8.1.8",
+    "yaml": "^2.9.1"
+  }
+}

@@ -1,0 +1,152 @@
+# Roadmap
+
+## Tracking platform foundation
+
+- [x] Start a persistent local demo with sample runs, metrics, traces, evaluation data, and a versioned prompt.
+- [x] Diagnose runtime, dependencies, MLflow environment settings, and tracking-server reachability with a read-only CLI command.
+- [x] Local server command with SQLite persistence and filesystem artifacts.
+- [x] Public health and package-version endpoints for service discovery.
+- [x] MLflow server-info endpoint with store and feature capabilities for clients and the browser UI.
+- [x] REST operations for experiments, runs, metrics, params, and tags.
+- [x] Async-scoped run workflows with experiment selection, descriptions, explicit and nested parent runs, run ID resumption, automatic lifecycle finalization, active-run metric and parameter logging, and trace linkage.
+- [x] MLflow-compatible system metric sampling for CPU, memory, disk, network, and available GPU devices, with per-run and global controls, node labels, aggregation, and resumed-run steps.
+- [x] Record model metadata in run history using MLflow's log-model API.
+- [x] Search dataset summaries logged as run inputs, separately from registered evaluation datasets.
+- [x] Paginated experiment, run, and metric-history APIs with safe filter expressions.
+- [x] Bounded, step-filtered bulk metric history for run charts.
+- [x] MLflow bulk metric-history reads across runs.
+- [x] Artifact proxy transfers with path containment checks.
+- [x] Model registry, version history, stages, and aliases.
+- [x] Model-version promotion by version, alias, stage, or latest `models:/` URI, with lineage and metadata preservation.
+- [x] Browser UI for experiment runs, traces, logged models, artifacts, and registered models.
+- [x] Typed Node.js client SDK and OTLP/HTTP trace ingestion, searchable span storage, and V2/V3 trace search and detail APIs.
+- [x] Render opted-in OpenTelemetry GenAI inputs and outputs in trace previews, classify GenAI inference spans as LLM, and aggregate standard GenAI token usage.
+- [x] Top-level asynchronous fluent API for tracking configuration, experiment selection, active-run workflows, metrics, params, tags, and artifacts.
+- [x] Fluent `startRun` and `endRun` lifecycle with async-local active-run state, nested parent restoration, and system-metric monitor cleanup.
+- [x] Retrieve the active run or the latest completed run from the current async context.
+- [x] Match MLflow fluent logging by starting an active run automatically when a logging call does not supply a run ID.
+- [x] Expose fluent experiment and run searches with active/default selection, experiment IDs or names, and all-experiment pagination.
+- [x] Expose fluent soft deletion and restoration for runs and experiments.
+- [x] Expose fluent single, batch, and delete operations for active experiment tags.
+- [x] Expose fluent run tag deletion for the active run or an explicitly selected run.
+- [x] Load and combine table artifacts through a fluent helper bound to the selected experiment.
+- [x] Fluent batch helpers for logging metrics, params, and tags with explicit run IDs or the active async-scoped run.
+- [x] Log a dataset or model input through a fluent helper with MLflow dataset context and tags.
+- [x] Expose fluent logged-model creation, model uploads, finalization, search, tags, parameters, and last-model lookup with active experiment, run, and model defaults.
+- [x] Register models from run, logged-model, model-version, local-directory, and direct cloud artifact URIs with lineage and automatic destination creation.
+- [x] Register uploaded packaged models during client or fluent model logging with `registeredModelName`.
+- [x] Log static and time-stepped images from encoded bytes, `Blob`s, or local files, including MLflow image paths, compact WebP previews, and a run-detail step selector.
+
+## Compatibility and operations
+
+- [x] Load dotenv files with the global `--env-file` option before command dispatch while preserving values already set in the shell.
+- [x] Upgrade the tracking and Gateway database schema from the CLI without binding a network port.
+- [x] Manage experiments, runs, and traces from the CLI with lifecycle and trace archival controls, trace linking, tags, feedback, expectations, assessment lifecycle commands, trace evaluation with TypeScript scorers, field-selectable trace output, CSV export, paginated table or JSON searches, environment-based experiment selection, and workspace-aware authentication.
+
+- [x] Run local and Git MLflow Projects with typed parameter resolution, remote path downloads, storage directories, Python version selection, environment managers, tracking metadata, and run lifecycle updates.
+- [x] List, download, and log run artifacts through the CLI, including artifact URI downloads and recursive local directory uploads.
+- [x] Log run text, dictionaries, and appendable JSON or Parquet tables through the TypeScript client SDK, with active-run overloads and table artifact metadata.
+- [x] Match MLflow client artifact file and directory logging, artifact downloads to local paths, and parent-run lookup.
+- [x] Stream run artifacts from Node and Web readable streams through authenticated and direct-cloud artifact uploads.
+- [x] Resolve run artifact root and path URIs through client and fluent APIs, including active-run creation and MLflow URI path handling.
+- [x] Load and combine MLflow JSON or Parquet table artifacts across experiment runs with optional run metadata columns.
+- [x] Add and remove model pip requirements from local, run, logged-model, proxied, and direct cloud artifacts while preserving registered model versions.
+- [x] Native `migrate-filestore` command imports experiments, runs, metric history, lineage, traces, assessments, logged models, and model registry metadata into SQLite while retaining artifact URIs and reading trace spans from their artifact files.
+- [x] `gc` permanently removes soft-deleted runs, experiments, and logged models with age and ID filters, workspace selection, and artifact cleanup; it also removes finalized prompt-optimization job records while preserving their tracking runs.
+- [x] Import an existing default `./mlruns` FileStore into SQLite during server startup while preserving artifact locations and respecting explicit backend configuration.
+- [x] Match MLflow update semantics by preserving omitted experiment names and registry descriptions on no-op requests.
+- [x] Persist registered-model deployment job identifiers through create, update, get, and search.
+- [x] Expand endpoint compatibility across current MLflow Tracking and Model Registry APIs.
+- [x] Serve legacy run artifact downloads and uploads, provide typed model-version byte, stream, file, and signed URL downloads, and serve trace data and attachment downloads.
+- [x] Validate model-version source locations against referenced run and logged-model artifact roots, resolve logged-model and nested model-version sources with alias, stage, and latest selectors, and enforce source READ access with native authorization.
+- [x] Route run and logged-model artifact transfers through stored artifact URIs for filesystem, S3, Google Cloud Storage, and Azure Blob Storage locations.
+- [x] MLflow proxied artifact listing by artifact URI path for runs and logged models, with Skills Registry listing preserved.
+- [x] Accept the current MLflow REST model-version search ceiling of 200,000 results while keeping the default page at 1,000.
+- [x] Support both GET and POST forms for latest registered-model versions.
+- [x] Serve MLflow REST routes through both `/api` and `/ajax-api` paths.
+- [x] Support MLflow GET forms for review-queue reads and prompt-optimization job search.
+- [x] Search prompt-optimization jobs across the workspace when no experiment filter is supplied.
+- [x] Match MLflow run metric summary, filtering, and ordering by highest step, then timestamp and value.
+- [x] Preserve the deprecated MLflow `user_id` field when creating runs through REST and the TypeScript client.
+- [x] Include empty run input and output containers in run responses.
+- [x] Match MLflow's plain-text `OK` response from `/health`.
+- [x] Order metric history ties by value after timestamp and step.
+- [x] Match MLflow experiment search default ordering and avoid duplicate experiment ID tie-breakers.
+- [x] Match MLflow's ProtoJSON handling for NaN and infinite metric values.
+- [x] Match MLflow IN and NOT IN filters for experiment IDs, run IDs, and model-version names.
+- [x] Match MLflow IS NULL and IS NOT NULL filters for run params/tags and experiment tags.
+- [x] Match MLflow model-version search aliases for `source_path` and `version_number`, with version-number ordering.
+- [x] AI Gateway REST resources for encrypted secrets, model definitions, endpoints, tags, endpoint bindings, traffic routing, and sequential fallback.
+- [x] OpenAI-compatible Gateway invocations, OpenAI and Anthropic passthrough routes, and trace-based usage tracking.
+- [x] Browser management for Gateway provider connections, endpoint lifecycle, a guardrail catalog, guardrail creation, attachment, removal, deletion, and ordering.
+- [x] AI Gateway budget policy REST APIs and typed client methods, fixed UTC windows, global/workspace/endpoint/user scopes, model token pricing, reject/alert enforcement, and exceedance webhooks.
+- [x] Scorer-backed instruction guardrails with ordered endpoint attachments, pre-request and post-response validation, sanitization actions, nested Gateway execution, budget checks, REST routes, and typed client methods.
+- [x] Add Google Gemini through its official OpenAI-compatible endpoint, including streaming and embeddings.
+- [x] Add a PostgreSQL metadata backend.
+- [x] Add a MySQL metadata backend with named workspace database isolation.
+- [x] Add a SQL Server metadata backend with named workspace schema isolation.
+- [x] Add pluggable artifact stores with S3-compatible storage, paged listings, multipart writes, and presigned transfers.
+- [x] Optional bearer-token and Basic authentication for server APIs and browser access.
+- [x] Host-header allowlisting, localhost CORS defaults, cross-origin write protection, and configurable security headers.
+- [x] Persistent MLflow Basic-auth users with a bootstrapped administrator and user-management REST and client APIs.
+- [x] Workspace-scoped MLflow roles, direct grants, permission resolution, and resource checks for experiments, runs, registered models, model versions, and artifacts.
+- [x] Extend granular role enforcement across prompts, scorers, Skills, traces, Gateway resources, evaluation datasets and jobs, review queues, issue workflows, and MCP server versions.
+- [x] MLflow webhook CRUD and test endpoints, typed client methods, encrypted secrets, and signed registry and prompt event delivery.
+- [x] MCP server registry REST APIs and client methods for server versions, lifecycle status, tags, aliases, and access endpoints.
+- [x] Experimental Skills Registry metadata, search, external source pointers, version lifecycle, aliases, tags, bulk Git registration, and typed client methods.
+- [x] Add Skills Registry local content uploads and artifact-backed retrieval.
+- [x] Add client-side Skills Registry pulls from Git, OCI, ZIP, and uploaded MLflow artifacts with staged content, safe paths, and digest verification.
+- [x] Add opt-in named workspaces with isolated metadata databases/schemas and artifact namespaces.
+- [x] Add workspace scoped bearer tokens with viewer, editor, and admin roles across the REST API and client.
+- [x] Add workspace and access-token administration in the browser UI.
+- [x] Add multipart artifact uploads for run and logged-model files.
+- [x] Add streaming artifact downloads and file destinations for run and logged-model artifacts.
+- [x] Add MLflow API compatibility guidance and an end-to-end example training workflow.
+- [x] Serve TypeScript-flavor and standard `python_function` models from local paths, `runs:/`, `models:/`, and proxied artifact URIs through the MLflow scoring protocol, using MLflow environment managers for Python dependencies.
+- [x] Generate MLflow model Docker build contexts and build serving images for bundled or mounted TypeScript and `python_function` models.
+- [x] Generate model predictions from JSON or CSV files and standard input for Python and TypeScript flavors.
+- [x] Prepare Python model environments from the CLI with MLflow's environment managers and optional MLflow installation.
+- [x] Install the invoking MLflow version into managed Python model environments during serving or prediction when requested.
+- [x] Configure per-server inference deadlines with the MLflow-compatible `models serve --timeout` option and SDK `timeoutSeconds` option.
+- [x] Use direct S3 and S3-compatible run and logged-model artifact URIs for listing, upload, streaming download, multipart transfer, presigned transfer, deletion, and model serving through standard AWS credentials and optional endpoint configuration.
+- [x] Use Google Cloud Storage for proxied artifact storage, direct run and logged-model transfers, model serving, workspace roots, and trace archival through Application Default Credentials.
+- [x] Use Azure Blob Storage for proxied artifact storage, direct run and logged-model transfers, model serving, workspace roots, and trace archival through shared-key and Azure identity credentials.
+- [x] Log packaged MLflow model directories with arbitrary flavors as logged models through the typed client SDK.
+
+## AI engineering workflows
+
+- [x] Standalone stdio MCP server with trace search and assessments, scorer registry, experiment and run tools, field selection, workspace authentication, and configurable tool groups.
+- [x] Browser trace explorer with span timelines, inputs, outputs, tags, and metadata.
+- [x] Saved custom trace views with A2UI templates, experiment-tag persistence, span and metric bindings, human feedback controls, and inline trace attachment previews.
+- [x] V2 and V3 trace creation and lifecycle updates with batch metadata retrieval.
+- [x] Async-scoped active model selection with trace and metric association, external model creation by name, and model-filtered trace search.
+- [x] First-class span links in the TypeScript tracing API and OTLP ingestion, with clickable related-span navigation in the trace viewer.
+- [x] Compose manual traces with wrapped OpenAI and Anthropic calls as nested LLM spans, with stream-aware trace finalization.
+- [x] Archive finalized trace spans from tracking storage or retained trace artifacts with server, workspace, and experiment retention controls plus on-demand archival.
+- [x] Remove archived span payloads during trace deletion while preserving read access until cleanup succeeds.
+- [x] Batch trace retrieval with experiment scoping and optional partial single-trace reads.
+- [x] Calculate normalized pointwise mutual information for trace filters.
+- [x] Query trace, span, and assessment metrics with dimensions, filters, percentiles, and time buckets.
+- [x] Link traces to runs and prompt versions through persistent entity associations.
+- [x] Add trace feedback, expectation, tag mutation, deletion APIs, and assessment display in the trace explorer.
+- [x] Logged model lifecycle, model artifacts, params, tags, metric search, and run input/output lineage.
+- [x] Add MLflow-compatible model signatures and input examples.
+- [x] Versioned scorer registry API.
+- [x] Dataset-backed evaluation runs with prediction callbacks, TypeScript scorers, trace assessments, aggregate metrics, and result artifacts.
+- [x] Evaluate registered dataset versions with dataset and record lineage on results and traces.
+- [x] Persistent evaluation dataset registry with REST-compatible CRUD, record upserts, pagination, tags, digests, and experiment associations.
+- [x] Browser evaluation dataset view with record management and dataset metadata.
+- [x] Experiment-scoped label schema CRUD with MLflow input validation, protected default feedback, and pagination.
+- [x] MLflow V3 review queue APIs and typed client methods for queue CRUD, reviewer assignment, trace membership, and shared status.
+- [x] Browser review workflow for queue setup, trace assignment, schema-based assessments, and review status.
+- [x] Persistent issue create, read, update, and search APIs with categories, metadata, trace counts, and paging.
+- [x] Browser issue triage with experiment-scoped search, creation, and editing.
+- [x] Asynchronous issue detection with pluggable TypeScript detectors, a browser workflow, persistent lifecycle, idempotency, bounded concurrency, trace sampling, and issue assessments.
+- [x] Persistent fixed-interval issue detection schedules with durable storage, REST routes, typed client methods, browser controls, and restart recovery.
+- [x] Built-in deterministic trace-error detector with error type, operation grouping, message fingerprints, and default server integration.
+- [x] Opt-in AI Gateway issue detector with bounded trace summaries, cancellation, and findings restricted to run traces and candidate issues.
+- [x] Prompt registry with immutable text and chat versions, aliases, tags, model configuration, and template formatting.
+- [x] Persistent MLflow prompt optimization jobs with configurable TypeScript optimizers, CLI module loading, paged evaluation data, progress, cancellation, recovery states, REST routes, and typed client methods.
+- [x] Manual TypeScript tracing with nested spans, input/output capture, error status, and run linkage.
+- [x] OpenAI JavaScript tracing adapter for Chat Completions, Responses, Embeddings, and Decisions, including streams.
+- [x] OpenAI and Anthropic JavaScript tracing adapters, including streamed requests.
