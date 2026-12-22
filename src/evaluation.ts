@@ -368,7 +368,7 @@ function aggregateMetrics(rows: MlflowEvaluationRowResult[], scorerNames: string
   return metrics;
 }
 
-function normalizeScore(result: TraceAssessmentValue | MlflowEvaluationScorerResult): NormalizedScore {
+export function normalizeScore(result: TraceAssessmentValue | MlflowEvaluationScorerResult): NormalizedScore {
   if (isMlflowEvaluationScorerResult(result)) {
     if (!isAssessmentValue(result.value)) throw new TypeError("Scorer result value must be a supported MLflow assessment value.");
     if (result.rationale !== undefined && typeof result.rationale !== "string") throw new TypeError("Scorer rationale must be a string.");

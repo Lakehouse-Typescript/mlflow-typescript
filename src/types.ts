@@ -176,7 +176,7 @@ export interface MetricWithRunId extends Metric {
 }
 
 export interface MetricHistoryBulkIntervalOptions {
-  maxResults: number;
+  maxResults?: number;
   startStep?: number;
   endStep?: number;
 }
@@ -437,6 +437,22 @@ export interface DetectMlflowIssuesOptions {
   idempotencyToken?: string;
 }
 
+export interface InvokeMlflowIssueDetectionOptions {
+  experimentId: string;
+  traceIds: string[];
+  categories: string[];
+  provider: string;
+  instructions?: string;
+  model?: string;
+  secretId?: string;
+  endpointName?: string;
+}
+
+export interface MlflowIssueDetectionJob {
+  job_id: string;
+  run_id: string;
+}
+
 export interface MlflowIssueFinding {
   name: string;
   description: string;
@@ -457,6 +473,8 @@ export interface MlflowIssueDetectionContext {
   traces: MlflowTrace[];
   issues: MlflowIssue[];
   signal: AbortSignal;
+  categories?: string[];
+  instructions?: string;
 }
 
 export type MlflowIssueDetector = (
@@ -757,6 +775,42 @@ export interface MlflowPromptOptimizationJobState {
   progress_updated_at?: number;
 }
 
+export interface MlflowJob {
+  status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED" | "TIMEOUT" | "CANCELED" | "NEEDS_RECOVERY";
+  result: unknown;
+  error_message: string | null;
+  status_details: Record<string, unknown> | null;
+  status_message: string | null;
+  progress: MlflowPromptOptimizationProgress | null;
+  progress_updated_at: number | null;
+}
+
+export interface InvokeMlflowScorerOptions {
+  experimentId: string;
+  serializedScorer: string;
+  traceIds: string[];
+  scorerName?: string;
+  scorerVersion?: number;
+  logAssessments?: boolean;
+}
+
+export interface MlflowScorerInvocationJob {
+  job_id: string;
+  trace_ids: string[];
+}
+
+export interface InvokeMlflowGenaiEvaluationOptions {
+  experimentId: string;
+  traceIds: string[];
+  serializedScorers: string[];
+  scorerVersions?: Array<number | null>;
+}
+
+export interface MlflowGenaiEvaluationJob {
+  job_id: string;
+  run_id: string;
+}
+
 export interface MlflowPromptOptimizationJob {
   job_id: string;
   run_id?: string;
@@ -1012,6 +1066,52 @@ export type MlflowGatewayModelLinkageType = "PRIMARY" | "FALLBACK";
 export interface MlflowGatewayFallbackConfig {
   strategy?: "SEQUENTIAL";
   max_attempts?: number;
+}
+
+export interface MlflowGatewayModelInfo {
+  model: string;
+  provider: string | null;
+  mode: string | null;
+  supports_function_calling: boolean;
+  supports_vision: boolean;
+  supports_reasoning: boolean;
+  supports_prompt_caching: boolean;
+  supports_response_schema: boolean;
+  max_input_tokens: number | null;
+  max_output_tokens: number | null;
+  input_cost_per_token: number | null;
+  output_cost_per_token: number | null;
+  modality: Record<string, unknown> | null;
+  deprecation_date: string | null;
+  last_updated_at: string | null;
+}
+
+export interface MlflowGatewayProviderField {
+  name: string;
+  type: string;
+  description: string;
+  required: boolean;
+  default?: string | null;
+}
+
+export interface MlflowGatewayProviderConfig {
+  default_mode: string;
+  auth_modes: Array<{
+    mode: string;
+    display_name: string;
+    description: string;
+    secret_fields: MlflowGatewayProviderField[];
+    config_fields: MlflowGatewayProviderField[];
+  }>;
+}
+
+export interface MlflowGatewayProviderConfigResponse extends MlflowGatewayProviderConfig {
+  env_credentials_available: boolean;
+}
+
+export interface MlflowGatewaySecretsConfig {
+  secrets_available: boolean;
+  using_default_passphrase: boolean;
 }
 
 export interface MlflowGatewaySecret {
@@ -1698,7 +1798,7 @@ export interface UpdateLoggedModelMetadataOptions {
 export interface MultipartUploadCredential {
   url: string;
   part_number: number;
-  headers?: Array<{ key: string; value: string }>;
+  headers?: Record<string, string> | Array<{ key: string; value: string }>;
 }
 
 export interface MultipartUploadPart {
@@ -1723,6 +1823,22 @@ export interface MlflowScorerVersion {
 export interface ListScorersOptions {
   experimentId?: string;
   experimentIds?: string[];
+}
+
+export interface MlflowOnlineScoringConfig {
+  online_scoring_config_id: string;
+  scorer_id: string;
+  experiment_id: string;
+  sample_rate: number;
+  filter_string?: string;
+}
+
+export interface MlflowOnlineScorer {
+  workspace?: string;
+  experimentId: string;
+  name: string;
+  score: (context: { traceId: string; trace: MlflowTrace; scorer: MlflowScorerVersion; signal: AbortSignal }) =>
+    TraceAssessmentValue | MlflowEvaluationScorerResult | Promise<TraceAssessmentValue | MlflowEvaluationScorerResult>;
 }
 
 export interface Page<T> {

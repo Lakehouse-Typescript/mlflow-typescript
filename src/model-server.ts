@@ -6,6 +6,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { parseDocument } from "yaml";
 import { MlflowClient } from "./client.js";
+import { applyModelInputs, parseModelInputs, type ModelInputs } from "./model-inputs.js";
+import { applyModelParameters, parseModelParameters, type ModelParameters } from "./model-parameters.js";
 import {
   maxMlflowScoringTimeoutSeconds,
   mlflowScoringServerRequestTimeoutMs,
@@ -18,6 +20,7 @@ export type { MlflowModelEnvironmentManager } from "./python-model-worker.js";
 const packageVersion = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 const inferenceBodyLimit = 100 * 1024 * 1024;
 const inferenceFormats = ["dataframe_split", "dataframe_records", "instances", "inputs"] as const;
+const unifiedLlmKeys = ["messages", "prompt", "input"] as const;
 
 export type MlflowModelInputFormat = typeof inferenceFormats[number] | "raw" | "csv";
 
@@ -56,7 +59,7 @@ export interface MlflowModelServerOptions {
 }
 
 type MlflowModelRuntime =
-  | { kind: "typescript"; predictor: MlflowModelPredictor; version: string }
+  | { kind: "typescript"; predictor: MlflowModelPredictor; version: string; parameters: ModelParameters; inputsSchema: ModelInputs | undefined }
   | { kind: "python"; server: PythonModelScoringServer; version: string };
 
 export class MlflowModelServer {
@@ -120,7 +123,7 @@ export class MlflowModelServer {
         } catch {
           throw invalidRequest("JSON input must contain a valid JSON value.");
         }
-        const normalized = normalizeJsonInvocation(jsonBody);
+        const normalized = normalizeJsonInvocation(jsonBody, this.runtime.parameters);
         inputs = normalized.inputs;
         inputFormat = normalized.inputFormat;
         params = normalized.params;
@@ -132,6 +135,8 @@ export class MlflowModelServer {
         throw unsupportedMediaType("Content-Type must be application/json or application/csv.");
       }
 
+      inputs = applyModelInputs(this.runtime.inputsSchema, inputs, inputFormat);
+      params = applyModelParameters(this.runtime.parameters, params);
       const predictionController = new AbortController();
       const context: MlflowModelPredictionContext = {
         modelDirectory: this.modelDirectory,
@@ -331,6 +336,8 @@ async function loadMlflowModel(
     throw new TypeError("MLmodel.flavors must contain python_function, pyfunc, or typescript.");
   }
   const flavor = asRecord(flavors.typescript, "MLmodel.flavors.typescript must be a mapping.");
+  const parameters = parseModelParameters(metadata.signature);
+  const inputsSchema = parseModelInputs(metadata.signature);
   const entryPoint = typeof flavor.entry_point === "string" ? flavor.entry_point : flavor.entryPoint;
   if (typeof entryPoint !== "string" || entryPoint.trim().length === 0 || isAbsolute(entryPoint)) {
     throw new TypeError("MLmodel.flavors.typescript.entry_point must be a relative module path.");
@@ -347,20 +354,20 @@ async function loadMlflowModel(
   const moduleContext = { modelDirectory: root };
   if (typeof modelModule.loadModel === "function") {
     const loaded = await (modelModule.loadModel as (context: { modelDirectory: string }) => unknown | Promise<unknown>)(moduleContext);
-    return { modelDirectory: root, runtime: { kind: "typescript", predictor: normalizePredictor(loaded, "loadModel() result"), version: packageVersion } };
+    return { modelDirectory: root, runtime: { kind: "typescript", predictor: normalizePredictor(loaded, "loadModel() result"), version: packageVersion, parameters, inputsSchema } };
   }
 
   const moduleDefault = modelModule.default;
   if (moduleDefault !== undefined) {
-    return { modelDirectory: root, runtime: { kind: "typescript", predictor: normalizePredictor(moduleDefault, "default export"), version: packageVersion } };
+    return { modelDirectory: root, runtime: { kind: "typescript", predictor: normalizePredictor(moduleDefault, "default export"), version: packageVersion, parameters, inputsSchema } };
   }
   if (modelModule.model !== undefined) {
-    return { modelDirectory: root, runtime: { kind: "typescript", predictor: normalizePredictor(modelModule.model, "model export"), version: packageVersion } };
+    return { modelDirectory: root, runtime: { kind: "typescript", predictor: normalizePredictor(modelModule.model, "model export"), version: packageVersion, parameters, inputsSchema } };
   }
   if (typeof modelModule.predict === "function") {
     return {
       modelDirectory: root,
-      runtime: { kind: "typescript", predictor: { predict: modelModule.predict as MlflowModelPredictFunction }, version: packageVersion },
+      runtime: { kind: "typescript", predictor: { predict: modelModule.predict as MlflowModelPredictFunction }, version: packageVersion, parameters, inputsSchema },
     };
   }
   throw new TypeError("The TypeScript model module must export loadModel(), a predictor, or predict().");
@@ -377,14 +384,21 @@ function normalizePredictor(value: unknown, label: string): MlflowModelPredictor
   };
 }
 
-function normalizeJsonInvocation(value: unknown): {
+function normalizeJsonInvocation(value: unknown, parameters: ModelParameters): {
   inputs: unknown;
   inputFormat: MlflowModelInputFormat;
   params?: Record<string, unknown>;
 } {
   if (!isRecord(value)) throw invalidRequest("JSON input must be an object.");
 
-  const params = value.params === undefined ? undefined : asRecord(value.params, "Inference params must be a JSON object.");
+  if (unifiedLlmKeys.some((key) => Object.hasOwn(value, key))) {
+    const inputs = Object.fromEntries(Object.entries(value).filter(([key]) => !parameters.has(key)));
+    const params = Object.fromEntries(Object.entries(value).filter(([key]) => parameters.has(key)));
+    return { inputs, inputFormat: "raw", ...(Object.keys(params).length === 0 ? {} : { params }) };
+  }
+
+  if (value.params !== undefined && value.params !== null && !isRecord(value.params)) throw invalidRequest("Inference params must be a JSON object.");
+  const params = value.params == null ? undefined : value.params as Record<string, unknown>;
   const formats = inferenceFormats.filter((format) => Object.hasOwn(value, format));
   if (formats.length > 1) throw invalidRequest("Inference input must use one MLflow input format at a time.");
   if (formats.length === 1) {

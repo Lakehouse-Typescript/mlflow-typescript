@@ -1,13 +1,5 @@
-export class MlflowServiceError extends Error {
-  constructor(
-    readonly errorCode: string,
-    readonly statusCode: number,
-    message: string,
-  ) {
-    super(message);
-    this.name = "MlflowServiceError";
-  }
-}
+import { MlflowServiceError } from '../error-definitions.js';
+export { MlflowServiceError } from '../error-definitions.js';
 
 export function missingResource(resource: string, identifier: string): MlflowServiceError {
   return new MlflowServiceError("RESOURCE_DOES_NOT_EXIST", 404, `${resource} '${identifier}' does not exist.`);

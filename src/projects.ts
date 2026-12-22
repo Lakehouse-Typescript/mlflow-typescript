@@ -1,5 +1,6 @@
-import { spawn } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -7,8 +8,16 @@ import { parse as parseYaml } from "yaml";
 import { MlflowClient } from "./client.js";
 import { MlflowError } from "./errors.js";
 import type { FileInfo, RunStatus, RunTag } from "./types.js";
+import { MlflowProjectCancelledError } from './error-definitions.js';
 
-export type MlflowProjectEnvironmentManager = "local" | "virtualenv" | "uv" | "conda";
+
+export type MlflowProjectEnvironmentManager = "local" | "virtualenv" | "uv" | "conda" | "docker";
+
+export interface MlflowProjectDockerAuth {
+  username: string;
+  password: string;
+  registry?: string;
+}
 
 export interface MlflowProjectRunOptions {
   projectUri: string;
@@ -18,13 +27,20 @@ export interface MlflowProjectRunOptions {
   subdirectory?: string;
   experimentId?: string;
   experimentName?: string;
+  runId?: string;
   runName?: string;
   trackingUri?: string;
   workspace?: string;
   storageDir?: string;
   envManager?: MlflowProjectEnvironmentManager;
   pythonExecutable?: string;
+  buildImage?: boolean;
+  dockerArgs?: Record<string, string | boolean>;
+  dockerAuth?: MlflowProjectDockerAuth;
+  signal?: AbortSignal;
 }
+
+export { MlflowProjectCancelledError } from './error-definitions.js';
 
 export interface MlflowProjectRunResult {
   runId: string;
@@ -51,7 +67,13 @@ interface LoadedProject {
   entryPoints: Map<string, ProjectEntryPoint>;
   condaEnvironment?: string;
   pythonEnvironment?: string;
-  hasDockerEnvironment: boolean;
+  dockerEnvironment?: ProjectDockerEnvironment;
+}
+
+interface ProjectDockerEnvironment {
+  image: string;
+  volumes: string[];
+  environment: Array<string | [string, string]>;
 }
 
 interface ResolvedProjectSource {
@@ -80,38 +102,68 @@ interface ChildResult {
 
 export async function runMlflowProject(options: MlflowProjectRunOptions): Promise<MlflowProjectRunResult> {
   if (options.projectUri.trim().length === 0) throw new TypeError("projectUri must be a local path or Git URI.");
-  const source = await resolveProjectSource(options.projectUri, options.version, options.subdirectory);
+  if (options.runId !== undefined && options.runId.trim().length === 0) throw new TypeError("runId must not be empty.");
+  checkProjectCancellation(options.signal);
+  const source = await resolveProjectSource(options.projectUri, options.version, options.subdirectory, options.signal);
   let environment: PreparedProjectEnvironment | undefined;
   let preparedParameters: PreparedProjectParameters | undefined;
   try {
-    const project = await loadProject(source.directory);
+    const project = await loadProject(source.directory, options.envManager);
+    const container = options.envManager === "docker" || (options.envManager === undefined && project.dockerEnvironment !== undefined);
     const entryPointName = options.entryPoint
       ?? (project.entryPoints.has("main") ? "main" : project.entryPoints.size === 1 ? [...project.entryPoints.keys()][0]! : "main");
-    const entryPoint = project.entryPoints.get(entryPointName);
+    const entryPoint = project.entryPoints.get(entryPointName)
+      ?? (options.entryPoint === undefined ? undefined : projectScriptEntryPoint(entryPointName, container));
     if (entryPoint === undefined) {
       throw new Error(`Project '${project.name}' has no entry point named '${entryPointName}'.`);
     }
-    const parameters = resolveProjectParameters(entryPoint, options.parameters ?? {});
+    const { declared: parameters, extra: extraParameters } = resolveProjectParameters(entryPoint, options.parameters ?? {});
     const pythonExecutable = options.pythonExecutable ?? process.env.MLFLOW_PYTHON_EXECUTABLE;
-    environment = await prepareProjectEnvironment(project, options.envManager, pythonExecutable);
+    checkProjectCancellation(options.signal);
+    environment = await prepareProjectEnvironment(project, options.envManager, pythonExecutable, options.signal);
 
     const trackingUri = options.trackingUri ?? process.env.MLFLOW_TRACKING_URI ?? "http://127.0.0.1:5000";
     const workspace = options.workspace ?? process.env.MLFLOW_WORKSPACE;
-    const client = new MlflowClient({
+    const clientOptions = {
       trackingUri,
       ...(workspace === undefined ? {} : { workspace }),
       ...(process.env.MLFLOW_TRACKING_TOKEN === undefined ? {} : { token: process.env.MLFLOW_TRACKING_TOKEN }),
       ...(process.env.MLFLOW_TRACKING_USERNAME === undefined ? {} : { username: process.env.MLFLOW_TRACKING_USERNAME }),
       ...(process.env.MLFLOW_TRACKING_PASSWORD === undefined ? {} : { password: process.env.MLFLOW_TRACKING_PASSWORD }),
+    };
+    const client = new MlflowClient(clientOptions);
+    const preparationClient = options.signal === undefined ? client : new MlflowClient({
+      ...clientOptions,
+      fetchImpl: projectPreparationFetch(options.signal),
     });
-    preparedParameters = await prepareProjectParameters(project, entryPoint, parameters, client, options.storageDir);
-    const command = formatProjectCommand(entryPoint.command, preparedParameters.values);
+    preparedParameters = await prepareProjectParameters(project, entryPoint, parameters, preparationClient, options.storageDir, options.signal);
+    checkProjectCancellation(options.signal);
+    if (environment.manager !== "docker" && (options.buildImage || options.dockerArgs !== undefined || options.dockerAuth !== undefined)) {
+      throw new Error("Docker options require a Docker project environment.");
+    }
+    const command = formatProjectCommand(entryPoint.command, preparedParameters.values, extraParameters, environment.manager === "docker");
     if (options.experimentId !== undefined && options.experimentName !== undefined) {
       throw new Error("Choose either experimentId or experimentName.");
     }
+    const existingRun = options.runId === undefined ? undefined : await client.getRun(options.runId.trim());
+    if (existingRun !== undefined && existingRun.info.lifecycle_stage !== "active") {
+      throw new Error(`Run '${existingRun.info.run_id}' is deleted.`);
+    }
     const experimentId = options.experimentName === undefined
-      ? options.experimentId ?? process.env.MLFLOW_EXPERIMENT_ID ?? "0"
-      : await findOrCreateExperiment(client, options.experimentName);
+      ? options.experimentId ?? existingRun?.info.experiment_id ?? process.env.MLFLOW_EXPERIMENT_ID ?? "0"
+      : existingRun === undefined
+        ? await findOrCreateExperiment(client, options.experimentName)
+        : (await client.getExperimentByName(options.experimentName)).experiment_id;
+    if (existingRun !== undefined && existingRun.info.experiment_id !== experimentId) {
+      throw new Error(`Run '${existingRun.info.run_id}' does not belong to experiment '${experimentId}'.`);
+    }
+    const loggedParameters = new Map(existingRun?.data.params.map(({ key, value }) => [key, value]));
+    for (const [key, value] of Object.entries({ ...parameters, ...extraParameters })) {
+      if (loggedParameters.has(key) && loggedParameters.get(key) !== value) {
+        throw new Error(`Run '${existingRun!.info.run_id}' already has a different value for parameter '${key}'.`);
+      }
+    }
+    checkProjectCancellation(options.signal);
     const tags: RunTag[] = [
       { key: "mlflow.source.type", value: "PROJECT" },
       { key: "mlflow.source.name", value: safeProjectSourceName(options.projectUri) },
@@ -120,15 +172,25 @@ export async function runMlflowProject(options: MlflowProjectRunOptions): Promis
       { key: "mlflow.user", value: process.env.USER ?? process.env.USERNAME ?? "unknown" },
     ];
     if (source.gitCommit !== undefined) tags.push({ key: "mlflow.source.git.commit", value: source.gitCommit });
-    const run = await client.createRun(experimentId, {
-      ...(options.runName === undefined ? {} : { runName: options.runName }),
-      userId: process.env.USER ?? process.env.USERNAME ?? "unknown",
-      tags,
-    });
-    const runId = run.info.run_id;
+    const runId = existingRun === undefined
+      ? (await client.createRun(experimentId, {
+        ...(options.runName === undefined ? {} : { runName: options.runName }),
+        userId: process.env.USER ?? process.env.USERNAME ?? "unknown",
+        tags,
+      })).info.run_id
+      : (await client.updateRun(existingRun.info.run_id, {
+        status: "RUNNING",
+        ...(options.runName === undefined ? {} : { runName: options.runName }),
+      })).run_id;
     let runTerminated = false;
     try {
-      for (const [key, value] of Object.entries(parameters)) await client.logParam(runId, key, value);
+      checkProjectCancellation(options.signal, runId);
+      if (existingRun !== undefined) await client.setTag(runId, "mlflow.project.env", environment.manager);
+      for (const [key, value] of Object.entries({ ...parameters, ...extraParameters })) {
+        if (loggedParameters.has(key)) continue;
+        await client.logParam(runId, key, value);
+        checkProjectCancellation(options.signal, runId);
+      }
       const childEnvironment: NodeJS.ProcessEnv = {
         ...environment.environment,
         MLFLOW_TRACKING_URI: trackingUri,
@@ -140,24 +202,55 @@ export async function runMlflowProject(options: MlflowProjectRunOptions): Promis
         ...(preparedParameters.storageDirectory === undefined ? {} : { MLFLOW_TMP_DIR: preparedParameters.storageDirectory }),
         ...(workspace === undefined ? {} : { MLFLOW_WORKSPACE: workspace }),
       };
-      const child = await runShellCommand(command, project.directory, childEnvironment);
+      const child = environment.manager === "docker"
+        ? await runDockerProject(project, entryPoint, preparedParameters, command, childEnvironment, client, runId, options, source.gitCommit)
+        : await runShellCommand(command, project.directory, childEnvironment, options.signal);
+      checkProjectCancellation(options.signal, runId);
       const status: RunStatus = child.code === 0 ? "FINISHED" : child.signal === null ? "FAILED" : "KILLED";
       const exitCode = child.code ?? (child.signal === null ? 1 : signalExitCode(child.signal));
-      await client.updateRun(runId, { status, endTime: Date.now() });
+      const finalStatus = await terminateProjectRun(client, runId, status);
       runTerminated = true;
-      if (status !== "FINISHED") {
+      if (exitCode !== 0) {
         throw new Error(`Project '${project.name}' entry point '${entryPointName}' exited with ${child.signal ?? child.code ?? "unknown status"} (run ${runId}).`);
       }
-      return { runId, projectName: project.name, entryPoint: entryPointName, status, exitCode };
+      return { runId, projectName: project.name, entryPoint: entryPointName, status: finalStatus, exitCode };
     } catch (error) {
-      if (!runTerminated) await client.updateRun(runId, { status: "FAILED", endTime: Date.now() }).catch(() => undefined);
+      if (!runTerminated) await terminateProjectRun(client, runId, options.signal?.aborted ? "KILLED" : "FAILED").catch(() => undefined);
+      if (options.signal?.aborted) throw new MlflowProjectCancelledError(runId, options.signal.reason);
       throw error;
     }
+  } catch (error) {
+    if (options.signal?.aborted && !(error instanceof MlflowProjectCancelledError)) {
+      throw new MlflowProjectCancelledError(undefined, options.signal.reason);
+    }
+    throw error;
   } finally {
-    await preparedParameters?.cleanup();
-    await environment?.cleanup();
-    await source.cleanup();
+    try { await preparedParameters?.cleanup(); }
+    finally {
+      try { await environment?.cleanup(); }
+      finally { await source.cleanup(); }
+    }
   }
+}
+
+async function terminateProjectRun(client: MlflowClient, runId: string, status: RunStatus): Promise<RunStatus> {
+  const current = (await client.getRun(runId)).info.status;
+  if (current === "FINISHED" || current === "FAILED" || current === "KILLED") return current;
+  return (await client.updateRun(runId, { status, endTime: Date.now() })).status;
+}
+
+function checkProjectCancellation(signal?: AbortSignal, runId?: string): void {
+  if (signal?.aborted) throw new MlflowProjectCancelledError(runId, signal.reason);
+}
+
+function projectPreparationFetch(signal: AbortSignal): typeof fetch {
+  return async (input, init) => {
+    const requestSignal = init?.signal ?? undefined;
+    return await fetch(input, {
+      ...init,
+      signal: requestSignal === undefined ? signal : AbortSignal.any([signal, requestSignal]),
+    });
+  };
 }
 
 async function findOrCreateExperiment(client: MlflowClient, name: string): Promise<string> {
@@ -174,26 +267,36 @@ async function findOrCreateExperiment(client: MlflowClient, name: string): Promi
   }
 }
 
-async function resolveProjectSource(projectUri: string, requestedVersion?: string, requestedSubdirectory?: string): Promise<ResolvedProjectSource> {
+async function resolveProjectSource(projectUri: string, requestedVersion?: string, requestedSubdirectory?: string, signal?: AbortSignal): Promise<ResolvedProjectSource> {
   const parsed = parseProjectUri(projectUri);
   const version = requestedVersion ?? parsed.version;
   const subdirectory = requestedSubdirectory ?? parsed.subdirectory;
-  if (!isGitUri(parsed.uri)) {
-    if (version !== undefined) throw new Error("--version applies to Git project URIs.");
-    const directory = parsed.uri.startsWith("file:") ? fileURLToPath(new URL(parsed.uri)) : resolve(parsed.uri);
+  const remoteGit = isGitUri(parsed.uri);
+  const localDirectory = remoteGit ? undefined
+    : parsed.uri.startsWith("file:") ? fileURLToPath(new URL(parsed.uri)) : resolve(parsed.uri);
+  if (!remoteGit && version === undefined) {
+    const directory = localDirectory!;
     const projectDirectory = await resolveProjectDirectory(directory, subdirectory);
     return { directory: projectDirectory, cleanup: async () => undefined };
   }
 
+  if (version?.startsWith("-")) throw new Error("A Git version must be a branch, tag, or commit.");
+  if (localDirectory !== undefined) {
+    const metadata = await stat(localDirectory);
+    if (!metadata.isDirectory()) throw new Error(`Project source '${localDirectory}' is not a directory.`);
+  }
+
   const temporaryDirectory = await mkdtemp(join(tmpdir(), "mlflow-project-"));
   try {
-    const result = await runExecutable("git", ["clone", "--quiet", parsed.uri, temporaryDirectory], process.cwd());
+    const result = await runExecutable("git", ["clone", "--quiet", "--", localDirectory ?? parsed.uri, temporaryDirectory], process.cwd(), false, process.env, signal);
     if (result.code !== 0) throw commandFailure("git clone", result);
     if (version !== undefined) {
-      const checkout = await runExecutable("git", ["checkout", "--quiet", version], temporaryDirectory);
+      const checkout = await runExecutable("git", ["checkout", "--quiet", version], temporaryDirectory, false, process.env, signal);
       if (checkout.code !== 0) throw commandFailure(`git checkout ${version}`, checkout);
     }
-    const commit = await runExecutable("git", ["rev-parse", "HEAD"], temporaryDirectory, true);
+    const submodules = await runExecutable("git", ["submodule", "update", "--init", "--recursive", "--quiet"], temporaryDirectory, false, process.env, signal);
+    if (submodules.code !== 0) throw commandFailure("git submodule update", submodules);
+    const commit = await runExecutable("git", ["rev-parse", "HEAD"], temporaryDirectory, true, process.env, signal);
     if (commit.code !== 0) throw commandFailure("git rev-parse HEAD", commit);
     return {
       directory: await resolveProjectDirectory(temporaryDirectory, subdirectory),
@@ -237,13 +340,23 @@ async function resolveProjectDirectory(root: string, subdirectory?: string): Pro
   return directory;
 }
 
-async function loadProject(directory: string): Promise<LoadedProject> {
-  const projectFile = join(directory, "MLproject");
+async function loadProject(directory: string, requestedManager?: MlflowProjectEnvironmentManager): Promise<LoadedProject> {
+  const directoryEntries = await readdir(directory, { withFileTypes: true });
+  const projectFilename = directoryEntries.find((entry) => entry.name === "MLproject")?.name
+    ?? directoryEntries.find((entry) => entry.name.toLowerCase() === "mlproject")?.name;
   let document: Record<string, unknown> = {};
-  if (await fileExists(projectFile)) {
-    const parsed: unknown = parseYaml(await readFile(projectFile, "utf8"));
+  if (projectFilename !== undefined) {
+    const parsed: unknown = parseYaml(await readFile(join(directory, projectFilename), "utf8"));
     if (!isRecord(parsed)) throw new Error("MLproject must contain a YAML mapping.");
     document = parsed;
+  }
+  const declaredEnvironments = ["docker_env", "conda_env", "python_env"].filter((key) => document[key] !== undefined && document[key] !== null);
+  if (declaredEnvironments.length > 1) throw new Error("MLproject can declare only one environment.");
+  const dockerEnvironment = document.docker_env == null ? undefined : parseProjectDockerEnvironment(document.docker_env);
+  const container = requestedManager === "docker" || (requestedManager === undefined && dockerEnvironment !== undefined);
+  const quote = container ? quotePosixShellValue : quoteShellValue;
+  if (dockerEnvironment !== undefined && (typeof document.name !== "string" || document.name.trim().length === 0)) {
+    throw new Error("A Docker project must declare a name in MLproject.");
   }
 
   const entryPoints = new Map<string, ProjectEntryPoint>();
@@ -261,17 +374,16 @@ async function loadProject(directory: string): Promise<LoadedProject> {
     }
   }
   if (entryPoints.size === 0) {
-    const files = (await readdir(directory, { withFileTypes: true }))
+    const files = directoryEntries
       .filter((entry) => entry.isFile() && /\.(?:py|sh)$/i.test(entry.name))
       .map((entry) => entry.name)
       .sort((left, right) => left.localeCompare(right));
     for (const file of files) {
       const extension = file.slice(file.lastIndexOf(".")).toLowerCase();
       const name = file === "main.py" || file === "main.sh" ? "main" : file.slice(0, -extension.length);
-      const command = extension === ".py" ? `python ${quoteShellValue(file)}` : `bash ${quoteShellValue(file)}`;
+      const command = extension === ".py" ? `python ${quote(file)}` : `bash ${quote(file)}`;
       entryPoints.set(name, { command, parameters: {} });
     }
-    if (entryPoints.size === 0) throw new Error("Project requires an MLproject file or a Python/shell entry point.");
   }
 
   const condaEnvironment = await configuredProjectFile(document.conda_env, "conda.yaml", directory);
@@ -282,8 +394,41 @@ async function loadProject(directory: string): Promise<LoadedProject> {
     entryPoints,
     ...(condaEnvironment === undefined ? {} : { condaEnvironment }),
     ...(pythonEnvironment === undefined ? {} : { pythonEnvironment }),
-    hasDockerEnvironment: document.docker_env !== undefined,
+    ...(dockerEnvironment === undefined ? {} : { dockerEnvironment }),
   };
+}
+
+function parseProjectDockerEnvironment(value: unknown): ProjectDockerEnvironment {
+  if (!isRecord(value) || typeof value.image !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/.test(value.image)) {
+    throw new Error("docker_env must specify a valid image.");
+  }
+  const volumes = value.volumes ?? [];
+  if (!Array.isArray(volumes) || !volumes.every((volume): volume is string => typeof volume === "string" && volume.length > 0)) {
+    throw new Error("docker_env.volumes must be a list of volume strings.");
+  }
+  const variables = value.environment ?? [];
+  if (!Array.isArray(variables)) throw new Error("docker_env.environment must be a list.");
+  const environment: ProjectDockerEnvironment["environment"] = [];
+  for (const variable of variables) {
+    const name = Array.isArray(variable) ? variable[0] : variable;
+    if (typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new Error("Docker environment variable names must be valid identifiers.");
+    }
+    if (Array.isArray(variable)) {
+      if (variable.length !== 2 || typeof variable[1] !== "string") throw new Error("Docker environment entries must be name/value pairs.");
+      environment.push([name, variable[1]]);
+    } else environment.push(name);
+  }
+  return { image: value.image, volumes, environment };
+}
+
+function projectScriptEntryPoint(name: string, container: boolean): ProjectEntryPoint | undefined {
+  const extension = name.slice(name.lastIndexOf(".")).toLowerCase();
+  if (extension !== ".py" && extension !== ".sh") return undefined;
+  const executable = extension === ".py" ? (container ? "python" : defaultProjectPythonExecutable())
+    : container ? "/bin/sh" : process.env.SHELL || "bash";
+  const quote = container ? quotePosixShellValue : quoteShellValue;
+  return { command: `${quote(executable)} ${quote(name)}`, parameters: {} };
 }
 
 function parseProjectParameterDefinitions(value: unknown, entryPoint: string): Record<string, ProjectParameterDefinition> {
@@ -310,9 +455,8 @@ function parseProjectParameterDefinitions(value: unknown, entryPoint: string): R
 function resolveProjectParameters(
   entryPoint: ProjectEntryPoint,
   supplied: Record<string, string>,
-): Record<string, string> {
-  const unknown = Object.keys(supplied).filter((name) => !Object.hasOwn(entryPoint.parameters, name));
-  if (unknown.length > 0) throw new Error(`Unknown project parameter(s): ${unknown.join(", ")}.`);
+): { declared: Record<string, string>; extra: Record<string, string> } {
+  const extra = Object.fromEntries(Object.entries(supplied).filter(([name]) => !Object.hasOwn(entryPoint.parameters, name)));
   const result: Record<string, string> = {};
   for (const [name, definition] of Object.entries(entryPoint.parameters)) {
     const value = Object.hasOwn(supplied, name)
@@ -321,7 +465,7 @@ function resolveProjectParameters(
     if (value === undefined) throw new Error(`Required project parameter '${name}' has no value or default.`);
     result[name] = validateProjectParameter(name, definition.type, value);
   }
-  return result;
+  return { declared: result, extra };
 }
 
 function validateProjectParameter(name: string, type: string, value: string): string {
@@ -360,6 +504,7 @@ async function prepareProjectParameters(
   parameters: Record<string, string>,
   client: MlflowClient,
   requestedStorageDirectory?: string,
+  signal?: AbortSignal,
 ): Promise<PreparedProjectParameters> {
   const values = { ...parameters };
   let storageDirectory: string | undefined;
@@ -383,6 +528,7 @@ async function prepareProjectParameters(
   };
   try {
     for (const [name, value] of Object.entries(parameters)) {
+      checkProjectCancellation(signal);
       const type = entryPoint.parameters[name]!.type.toLowerCase();
       if (type === "uri") {
         values[name] = hasUriScheme(value) ? value : resolve(project.directory, value);
@@ -407,6 +553,7 @@ async function prepareProjectParameters(
       parameterIndex += 1;
       await mkdir(parameterDirectory, { recursive: true });
       values[name] = await downloadProjectPathParameter(client, value, parameterDirectory);
+      checkProjectCancellation(signal);
     }
     return {
       values,
@@ -565,16 +712,19 @@ function safeProjectArtifactDestination(root: string, artifactPath: string): str
   return destination;
 }
 
-function formatProjectCommand(command: string, parameters: Record<string, string>): string {
-  return command.replace(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_placeholder, name: string) => {
+function formatProjectCommand(command: string, parameters: Record<string, string>, extra: Record<string, string>, container = false): string {
+  const quote = container ? quotePosixShellValue : quoteShellValue;
+  const formatted = command.replace(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_placeholder, name: string) => {
     const value = parameters[name];
     if (value === undefined) throw new Error(`Project command refers to undefined parameter '${name}'.`);
-    return quoteShellValue(value);
+    return quote(value);
   });
+  const arguments_ = Object.entries(extra).flatMap(([name, value]) => [quote(`--${name}`), quote(value)]);
+  return [formatted, ...arguments_].join(" ");
 }
 
 function quoteShellValue(value: string): string {
-  if (process.platform !== "win32") return `'${value.replaceAll("'", "'\\''")}'`;
+  if (process.platform !== "win32") return quotePosixShellValue(value);
   const escaped = value
     .replaceAll("^", "^^")
     .replaceAll("%", "%%")
@@ -587,18 +737,23 @@ function quoteShellValue(value: string): string {
   return `"${escaped}"`;
 }
 
+function quotePosixShellValue(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 async function prepareProjectEnvironment(
   project: LoadedProject,
   requestedManager: MlflowProjectEnvironmentManager | undefined,
   requestedPythonExecutable?: string,
+  signal?: AbortSignal,
 ): Promise<PreparedProjectEnvironment> {
-  if (requestedManager === undefined && project.hasDockerEnvironment
-    && project.condaEnvironment === undefined && project.pythonEnvironment === undefined) {
-    throw new Error("This project declares a Docker environment. Choose local, virtualenv, uv, or conda with --env-manager.");
-  }
-  const manager = requestedManager ?? (project.condaEnvironment !== undefined
+  const manager = requestedManager ?? (project.dockerEnvironment !== undefined ? "docker" : project.condaEnvironment !== undefined
     ? "conda"
     : project.pythonEnvironment !== undefined ? "virtualenv" : "local");
+  if (manager === "docker") {
+    if (project.dockerEnvironment === undefined) throw new Error("The docker environment manager requires docker_env in MLproject.");
+    return { manager, environment: process.env, cleanup: async () => undefined };
+  }
   if (manager === "local") return { manager, environment: process.env, cleanup: async () => undefined };
 
   const pythonEnvironmentDocument = project.pythonEnvironment === undefined
@@ -613,7 +768,7 @@ async function prepareProjectEnvironment(
   try {
     if (manager === "conda") {
       if (project.condaEnvironment === undefined) throw new Error("The conda environment manager requires conda_env in MLproject or conda.yaml.");
-      const result = await runExecutable("conda", ["env", "create", "--prefix", environmentPath, "--file", project.condaEnvironment], project.directory);
+      const result = await runExecutable("conda", ["env", "create", "--prefix", environmentPath, "--file", project.condaEnvironment], project.directory, false, process.env, signal);
       if (result.code !== 0) throw commandFailure("conda environment creation", result);
     } else {
       if (project.condaEnvironment !== undefined && project.pythonEnvironment === undefined) {
@@ -622,12 +777,12 @@ async function prepareProjectEnvironment(
       if (manager === "virtualenv") {
         const pythonExecutable = requestedPythonExecutable ?? (pythonVersion === undefined
           ? defaultProjectPythonExecutable()
-          : await resolveProjectPythonExecutable(pythonVersion, project.directory));
-        const result = await runExecutable(pythonExecutable, ["-m", "venv", environmentPath], project.directory);
+          : await resolveProjectPythonExecutable(pythonVersion, project.directory, signal));
+        const result = await runExecutable(pythonExecutable, ["-m", "venv", environmentPath], project.directory, false, process.env, signal);
         if (result.code !== 0) throw commandFailure("Python virtual environment creation", result);
       } else {
         const pythonExecutable = requestedPythonExecutable ?? pythonVersion ?? defaultProjectPythonExecutable();
-        const result = await runExecutable("uv", ["venv", environmentPath, "--python", pythonExecutable], project.directory);
+        const result = await runExecutable("uv", ["venv", environmentPath, "--python", pythonExecutable], project.directory, false, process.env, signal);
         if (result.code !== 0) throw commandFailure("uv environment creation", result);
       }
       if (pythonEnvironmentDocument !== undefined) {
@@ -639,8 +794,8 @@ async function prepareProjectEnvironment(
         if (dependencies.length > 0) {
           const environmentPython = projectPythonPath(environmentPath);
           const result = manager === "uv"
-            ? await runExecutable("uv", ["pip", "install", "--python", environmentPython, ...dependencies], project.directory)
-            : await runExecutable(environmentPython, ["-m", "pip", "install", ...dependencies], project.directory);
+            ? await runExecutable("uv", ["pip", "install", "--python", environmentPython, ...dependencies], project.directory, false, process.env, signal)
+            : await runExecutable(environmentPython, ["-m", "pip", "install", ...dependencies], project.directory, false, process.env, signal);
           if (result.code !== 0) throw commandFailure(`${manager} project dependencies installation`, result);
         }
       }
@@ -682,17 +837,156 @@ function defaultProjectPythonExecutable(): string {
   return process.platform === "win32" ? "python" : "python3";
 }
 
-async function resolveProjectPythonExecutable(version: string, cwd: string): Promise<string> {
+async function runDockerProject(
+  project: LoadedProject,
+  entryPoint: ProjectEntryPoint,
+  parameters: PreparedProjectParameters,
+  command: string,
+  childEnvironment: NodeJS.ProcessEnv,
+  client: MlflowClient,
+  runId: string,
+  options: MlflowProjectRunOptions,
+  gitCommit?: string,
+): Promise<ChildResult> {
+  const docker = project.dockerEnvironment!;
+  if (options.buildImage !== undefined && typeof options.buildImage !== "boolean") throw new TypeError("buildImage must be a boolean.");
+  const dockerArguments: string[] = [];
+  for (const [name, value] of Object.entries(options.dockerArgs ?? {})) {
+    if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(name) || ["name", "rm", "detach", "d"].includes(name)) {
+      throw new Error(`Docker run argument '${name}' is reserved or invalid.`);
+    }
+    const flag = name.length === 1 ? `-${name}` : `--${name}`;
+    if (value === true) dockerArguments.push(flag);
+    else if (typeof value === "string") dockerArguments.push(flag, value);
+    else if (value !== false) throw new TypeError(`Docker run argument '${name}' must be a string or boolean.`);
+  }
+  const variables = new Map<string, string>();
+  for (const name of ["MLFLOW_TRACKING_URI", "MLFLOW_RUN_ID", "MLFLOW_EXPERIMENT_ID", "MLFLOW_WORKSPACE",
+    "MLFLOW_TRACKING_TOKEN", "MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD", "MLFLOW_TMP_DIR",
+    "MLFLOW_PROJECT_NAME", "MLFLOW_PROJECT_ENTRY_POINT"]) {
+    const value = childEnvironment[name];
+    if (value !== undefined) variables.set(name, value);
+  }
+  if (options.buildImage) variables.set("MLFLOW_PROJECT_DIR", "/mlflow/projects/code/");
+  for (const variable of docker.environment) {
+    if (Array.isArray(variable)) variables.set(variable[0], variable[1]);
+    else {
+      const value = process.env[variable];
+      if (value === undefined) throw new Error(`Docker project requires environment variable '${variable}'.`);
+      variables.set(variable, value);
+    }
+  }
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "mlflow-project-docker-"));
+  const environment = { ...process.env };
+  let containerName: string | undefined;
   try {
-    const install = await runExecutable("pyenv", ["install", "--skip-existing", version], cwd);
+    if (options.dockerAuth !== undefined) {
+      const { username, password, registry } = options.dockerAuth;
+      if (!username || !password || /[\r\n]/.test(username + password) || (registry !== undefined && !/^[A-Za-z0-9][A-Za-z0-9.:-]*$/.test(registry))) {
+        throw new TypeError("Docker authentication requires a username, password, and optional registry host.");
+      }
+      environment.DOCKER_CONFIG = join(temporaryDirectory, "docker-config");
+      await mkdir(environment.DOCKER_CONFIG);
+      const login = await runProjectDockerCommand(["login", "--username", username, "--password-stdin", ...(registry === undefined ? [] : [registry])],
+        project.directory, environment, options.signal, { input: password + "\n" });
+      if (login.code !== 0) throw commandFailure("docker login", login);
+    }
+    const info = await runProjectDockerCommand(["info", "--format", "{{.ServerVersion}}"], project.directory, environment, options.signal, { quiet: true });
+    if (info.code !== 0) throw new Error("The Docker daemon is unavailable. Start Docker and try again.");
+    let image = docker.image;
+    if (options.buildImage) {
+      const repository = project.name.toLowerCase().replace(/[^a-z0-9._/-]+/g, "-").replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "");
+      if (!repository) throw new Error("The Docker project name must contain an image repository name.");
+      image = repository + (gitCommit === undefined ? "" : `:${gitCommit.slice(0, 7)}`);
+      const dockerfile = join(temporaryDirectory, "Dockerfile");
+      await writeFile(dockerfile, `FROM ${docker.image}\nCOPY . /mlflow/projects/code/\nWORKDIR /mlflow/projects/code/\n`);
+      const build = await runProjectDockerCommand(["build", "--tag", image, "--file", dockerfile, "."], project.directory, environment, options.signal);
+      if (build.code !== 0) throw commandFailure("docker build", build);
+    } else {
+      const inspect = await runProjectDockerCommand(["image", "inspect", "--format", "{{.Id}}", image], project.directory, environment, options.signal, { quiet: true });
+      if (inspect.code !== 0) {
+        const pull = await runProjectDockerCommand(["pull", image], project.directory, environment, options.signal);
+        if (pull.code !== 0) throw commandFailure("docker pull", pull);
+      }
+    }
+    const inspected = await runProjectDockerCommand(["image", "inspect", "--format", "{{.Id}}", image], project.directory, environment, options.signal, { capture: true });
+    if (inspected.code !== 0 || !inspected.stdout.trim()) throw commandFailure("docker image inspect", inspected);
+    await client.setTag(runId, "mlflow.docker.image.uri", image);
+    await client.setTag(runId, "mlflow.docker.image.id", inspected.stdout.trim());
+    const args = ["run", "--rm", ...dockerArguments];
+    containerName = `mlflow-project-${randomUUID()}`;
+    args.push("--name", containerName);
+    for (const volume of docker.volumes) args.push("--volume", volume);
+    if (parameters.storageDirectory !== undefined) args.push("--volume", `${parameters.storageDirectory}:${parameters.storageDirectory}`);
+    for (const [name, value] of Object.entries(parameters.values)) {
+      if (entryPoint.parameters[name]?.type.toLowerCase() !== "path" || !isAbsolute(value)) continue;
+      if (parameters.storageDirectory !== undefined && (value === parameters.storageDirectory || value.startsWith(parameters.storageDirectory + sep))) continue;
+      try { await stat(value); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+      args.push("--volume", `${value}:${value}:ro`);
+    }
+    const dockerClientVariables = new Set(["PATH", "HOME", "USERPROFILE", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME"]);
+    const isolatedVariables: string[] = [];
+    for (const [name, value] of variables) {
+      if (dockerClientVariables.has(name.toUpperCase()) || name.toUpperCase().startsWith("DOCKER_")) {
+        if (/[\r\n]/.test(value)) throw new Error(`Docker environment variable '${name}' must be a single line.`);
+        isolatedVariables.push(`${name}=${value}`);
+      } else {
+        environment[name] = value;
+        args.push("--env", name);
+      }
+    }
+    if (isolatedVariables.length > 0) {
+      const envFile = join(temporaryDirectory, "container.env");
+      await writeFile(envFile, isolatedVariables.join("\n") + "\n", { mode: 0o600 });
+      args.push("--env-file", envFile);
+    }
+    args.push(image, "/bin/sh", "-c", command);
+    return await runProjectDockerCommand(args, project.directory, environment, options.signal);
+  } finally {
+    if (containerName !== undefined && options.signal?.aborted) {
+      await runProjectDockerCommand(["rm", "--force", containerName], project.directory, environment, AbortSignal.timeout(10_000), { quiet: true }).catch(() => undefined);
+    }
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+}
+
+async function runProjectDockerCommand(
+  args: string[], cwd: string, environment: NodeJS.ProcessEnv, signal?: AbortSignal,
+  options: { capture?: boolean; quiet?: boolean; input?: string } = {},
+): Promise<ChildResult> {
+  checkProjectCancellation(signal);
+  const child = spawn("docker", args, {
+    cwd, env: environment, detached: process.platform !== "win32",
+    stdio: [options.input === undefined ? "inherit" : "pipe", options.capture || options.quiet ? "pipe" : "inherit", options.quiet ? "ignore" : "inherit"],
+  });
+  let stdout = "";
+  child.stdout?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk: string) => { if (options.capture) stdout += chunk; });
+  if (options.input !== undefined) {
+    child.stdin?.on("error", () => undefined);
+    child.stdin?.end(options.input);
+  }
+  try {
+    return { ...await waitForProjectProcess(child, signal), stdout };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("Docker CLI was not found. Install Docker and try again.", { cause: error });
+    throw error;
+  }
+}
+
+async function resolveProjectPythonExecutable(version: string, cwd: string, signal?: AbortSignal): Promise<string> {
+  try {
+    const install = await runExecutable("pyenv", ["install", "--skip-existing", version], cwd, false, process.env, signal);
     if (install.code !== 0) throw commandFailure("pyenv Python installation", install);
     const environment = { ...process.env, PYENV_VERSION: version };
-    const resolved = await runExecutable("pyenv", ["which", "python"], cwd, true, environment);
+    const resolved = await runExecutable("pyenv", ["which", "python"], cwd, true, environment, signal);
     if (resolved.code !== 0 || resolved.stdout.trim().length === 0) {
       throw new Error("pyenv did not return the selected Python interpreter.");
     }
     return resolved.stdout.trim();
   } catch (error) {
+    if (error instanceof MlflowProjectCancelledError) throw error;
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
       "python_env.yaml requests Python " + version + ". Install pyenv or pass --python-executable to select an interpreter. " + detail,
@@ -738,28 +1032,83 @@ async function runExecutable(
   cwd: string,
   captureStdout = false,
   environment: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
 ): Promise<ChildResult> {
+  checkProjectCancellation(signal);
   const child = spawn(executable, arguments_, {
     cwd,
     env: environment,
+    detached: process.platform !== "win32",
     stdio: captureStdout ? ["ignore", "pipe", "inherit"] : "inherit",
   });
   let stdout = "";
   child.stdout?.setEncoding("utf8");
   child.stdout?.on("data", (chunk: string) => { stdout += chunk; });
-  const result = await new Promise<ChildResult>((resolveResult, reject) => {
-    child.once("error", reject);
-    child.once("close", (code, signal) => resolveResult({ code, signal, stdout }));
-  });
-  return result;
+  const result = await waitForProjectProcess(child, signal);
+  return { ...result, stdout };
 }
 
-async function runShellCommand(command: string, cwd: string, env: NodeJS.ProcessEnv): Promise<ChildResult> {
-  const child = spawn(command, { cwd, env, shell: true, stdio: "inherit" });
-  return await new Promise<ChildResult>((resolveResult, reject) => {
-    child.once("error", reject);
-    child.once("close", (code, signal) => resolveResult({ code, signal, stdout: "" }));
+async function runShellCommand(command: string, cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<ChildResult> {
+  checkProjectCancellation(signal);
+  const child = spawn(command, { cwd, env, shell: true, stdio: "inherit", detached: process.platform !== "win32" });
+  return { ...await waitForProjectProcess(child, signal), stdout: "" };
+}
+
+async function waitForProjectProcess(child: ChildProcess, signal?: AbortSignal): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  return await new Promise((resolveResult, reject) => {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const abort = (): void => {
+      stopProjectProcess(child, false);
+      timeout = setTimeout(() => stopProjectProcess(child, true), 5_000);
+      timeout.unref();
+    };
+    const cleanup = (): void => {
+      signal?.removeEventListener("abort", abort);
+      if (timeout !== undefined) clearTimeout(timeout);
+    };
+    child.once("error", (error) => {
+      cleanup();
+      reject(signal?.aborted ? new MlflowProjectCancelledError(undefined, signal.reason) : error);
+    });
+    child.once("close", (code, exitSignal) => {
+      if (signal?.aborted) {
+        const cancelled = (): void => {
+          cleanup();
+          reject(new MlflowProjectCancelledError(undefined, signal.reason));
+        };
+        void waitForProjectGroup(child).then(cancelled, cancelled);
+      } else {
+        cleanup();
+        resolveResult({ code, signal: exitSignal });
+      }
+    });
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
   });
+}
+
+async function waitForProjectGroup(child: ChildProcess): Promise<void> {
+  if (process.platform === "win32" || child.pid === undefined) return;
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    try { process.kill(-child.pid, 0); }
+    catch { return; }
+    await new Promise<void>((resolveWait) => setTimeout(resolveWait, 50));
+  }
+  stopProjectProcess(child, true);
+}
+
+function stopProjectProcess(child: ChildProcess, force: boolean): void {
+  if (child.pid === undefined) return;
+  if (process.platform === "win32") {
+    const terminator = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    terminator.once("error", () => { child.kill(); });
+    return;
+  }
+  try { process.kill(-child.pid, force ? "SIGKILL" : "SIGTERM"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") child.kill(force ? "SIGKILL" : "SIGTERM");
+  }
 }
 
 function commandFailure(command: string, result: ChildResult): Error {

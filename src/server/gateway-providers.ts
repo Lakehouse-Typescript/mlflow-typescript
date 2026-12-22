@@ -7,6 +7,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import type { MlflowGatewayRuntimeEndpoint, MlflowGatewayRuntimeModel } from "./gateway.js";
 import { cleanHostname, isPublicAddress, resolvePublicAddresses } from "./webhooks.js";
 import { invalidParameter, MlflowServiceError } from "./service-error.js";
+import { assertGatewayProviderAllowed } from "./gateway-catalog.js";
 import type { LookupAddress } from "node:dns";
 import type { LookupFunction } from "node:net";
 
@@ -23,6 +24,7 @@ export interface MlflowGatewayInvocation {
 export interface MlflowGatewayProviderOptions {
   allowPrivateTargets?: boolean;
   allowedSchemes?: string[];
+  signal?: AbortSignal;
   beforeAttempt?: (model: MlflowGatewayRuntimeModel) => Promise<void>;
 }
 
@@ -67,6 +69,7 @@ export async function invokeMlflowGateway(
   if (candidates.length === 0) throw new MlflowServiceError("INVALID_STATE", 400, "The gateway endpoint has no configured models.");
   let lastError: unknown;
   for (let index = 0; index < candidates.length; index += 1) {
+    options.signal?.throwIfAborted();
     const model = candidates[index]!;
     const plan = createProviderPlan(model, invocation);
     try {
@@ -100,6 +103,7 @@ export async function invokeMlflowGateway(
       }
       return { statusCode: upstream.statusCode, headers: upstream.headers, body: upstream.body, model };
     } catch (error) {
+      options.signal?.throwIfAborted();
       lastError = error;
       if (error instanceof MlflowServiceError) throw error;
       if (index + 1 >= candidates.length) {
@@ -211,6 +215,7 @@ function createProviderPlan(model: MlflowGatewayRuntimeModel, invocation: Mlflow
 
 function providerFamily(model: MlflowGatewayRuntimeModel): ProviderFamily {
   const provider = model.definition.provider.toLowerCase();
+  assertGatewayProviderAllowed(provider);
   const configuredBase = model.auth_config.api_base;
   if (provider === "anthropic") {
     return { kind: "anthropic", baseUrl: configuredBase ?? "https://api.anthropic.com/v1", supportsResponsesApi: false };
@@ -590,6 +595,7 @@ async function requestProvider(plan: ProviderPlan, options: MlflowGatewayProvide
     },
     lookup: pinnedLookup,
     agent: false,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
   };
   return await new Promise<UpstreamResponse>((resolve, reject) => {
     const request = plan.url.protocol === "https:"

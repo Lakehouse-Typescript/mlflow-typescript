@@ -185,7 +185,9 @@ export class WebhookSecretVault {
     }
     const isRemoteDatabase = databasePath.startsWith("postgres://")
       || databasePath.startsWith("postgresql://")
-      || databasePath.startsWith("mysql://");
+      || databasePath.startsWith("mysql://")
+      || databasePath.startsWith("mssql://")
+      || databasePath.startsWith("mssql+tedious://");
     const keyPath = configuredKeyPath === undefined
       ? (isRemoteDatabase ? resolve("./mlflow-webhook-key") : `${databasePath}.webhook-key`)
       : resolve(configuredKeyPath);

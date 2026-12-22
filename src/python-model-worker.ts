@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
+import { delimiter, dirname, isAbsolute, resolve } from "node:path";
 
 export type MlflowModelEnvironmentManager = "local" | "virtualenv" | "uv" | "conda";
 
@@ -30,7 +31,7 @@ export async function preparePythonModelEnvironment(options: PythonModelEnvironm
     "--model-uri", options.modelUri,
     "--env-manager", options.envManager,
     ...(options.installMlflow === true ? ["--install-mlflow"] : []),
-  ], { stdio: "inherit" });
+  ], { stdio: "inherit", env: pythonProcessEnvironment(options.pythonExecutable) });
   const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
     child.once("error", reject);
     child.once("close", (code, signal) => resolve({ code, signal }));
@@ -88,7 +89,7 @@ export class PythonModelScoringServer {
     ], {
       stdio: ["ignore", "ignore", "pipe"],
       env: {
-        ...process.env,
+        ...pythonProcessEnvironment(pythonExecutable),
         MLFLOW_SCORING_SERVER_REQUEST_TIMEOUT: String(timeoutSeconds),
         MLFLOW_MODELS_WORKERS: "1",
       },
@@ -182,6 +183,12 @@ export class PythonModelScoringServer {
     const diagnostic = this.diagnostic.trim();
     return diagnostic.length === 0 ? "" : `\nMLflow output:\n${diagnostic}`;
   }
+}
+
+function pythonProcessEnvironment(executable: string): NodeJS.ProcessEnv {
+  if (!isAbsolute(executable) && !executable.includes("/") && !executable.includes("\\")) return process.env;
+  const binDirectory = dirname(resolve(executable));
+  return { ...process.env, PATH: [binDirectory, process.env.PATH].filter(Boolean).join(delimiter) };
 }
 
 async function reservePort(): Promise<number> {

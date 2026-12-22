@@ -53,11 +53,12 @@ export class FileSystemMlflowArtifactStore implements MlflowArtifactStore {
     options: MlflowArtifactListOptions = {},
   ): Promise<MlflowArtifactListPage> {
     const normalizedPath = normalizeArtifactSegments(artifactPath, true);
-    const { root, target } = await this.targetPath(rootKey, artifactPath, true, normalizedPath.length === 0);
+    const { root, target } = await this.targetPath(rootKey, artifactPath, normalizedPath.length === 0);
     let entries;
     try {
       entries = await readdir(target, { withFileTypes: true });
     } catch (error) {
+      if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOTDIR") return { files: [] };
       if (isMissingPath(error)) throw missingResource("Artifact directory", artifactPath);
       throw error;
     }

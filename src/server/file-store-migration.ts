@@ -537,8 +537,8 @@ async function migrateRegisteredModels(
   const insertVersion = store.db.prepare(`
     INSERT INTO model_versions (
       name, version, creation_timestamp, last_updated_timestamp, last_stage_transition_timestamp,
-      description, source, run_id, status, status_message, current_stage, run_link, model_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      description, source, storage_location, run_id, status, status_message, current_stage, run_link, model_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertVersionTag = store.db.prepare(
     "INSERT INTO model_version_tags (version_id, key, value) VALUES (?, ?, ?)",
@@ -584,6 +584,7 @@ async function migrateRegisteredModels(
         optionalInteger(versionMetadata.last_stage_transition_timestamp, "last_stage_transition_timestamp", versionPath) ?? versionCreationTime,
         stringValue(versionMetadata.description, ""),
         stringValue(versionMetadata.source ?? versionMetadata.storage_location, ""),
+        nullableString(versionMetadata.storage_location),
         nullableString(versionMetadata.run_id),
         stringValue(versionMetadata.status, "READY"),
         stringValue(versionMetadata.status_message, ""),

@@ -89,6 +89,7 @@ export function beginMlflowTrace(
   const traceId = `tr-${rawTraceId}`;
   const root = createSpan(rawTraceId, options.name, options.spanType ?? "CHAIN", options.inputs, undefined, options.startTimeMillis);
   root.attributes.push({ key: "mlflow.traceName", value: { stringValue: options.name } });
+  root.attributes.push({ key: "mlflow.traceTag.mlflow.traceName", value: { stringValue: options.name } });
   const modelId = options.modelId ?? getActiveModelId();
   if (modelId !== undefined) root.attributes.push({ key: "mlflow.modelId", value: { stringValue: modelId } });
   for (const [key, value] of Object.entries(options.tags ?? {})) {
@@ -148,7 +149,10 @@ function createTraceContext(
     setAttribute: (key, value) => {
       assertActive();
       if (key.trim().length === 0) throw new TypeError("Trace attribute names must not be empty.");
-      currentSpan.attributes.push({ key, value: otlpValue(value) });
+      const attribute = { key, value: otlpValue(value) };
+      const index = currentSpan.attributes.findIndex((entry) => entry.key === key);
+      if (index === -1) currentSpan.attributes.push(attribute);
+      else currentSpan.attributes[index] = attribute;
     },
     addLink: (link) => {
       assertActive();

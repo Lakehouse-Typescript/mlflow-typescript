@@ -6,6 +6,11 @@ import { createRemoteArtifactStore } from "./remote-artifact-store.js";
 import { invalidParameter } from "./service-error.js";
 import type { MlflowTraceArchivalServerConfig, MlflowTraceArchivalWorkspaceConfig } from "../types.js";
 import { formatMlflowAzureArtifactUri, parseMlflowAzureArtifactUri } from "../azure-artifacts.js";
+import {
+  MalformedTraceArchiveError,
+  UnsupportedTraceArchiveError,
+} from '../error-definitions.js';
+
 
 export const TRACE_ARCHIVE_ROOT_KEY = "mlflow-trace-archive";
 export const TRACE_SPANS_LOCATION_TAG = "mlflow.trace.spansLocation";
@@ -14,9 +19,9 @@ export const TRACE_ARCHIVAL_FAILURE_TAG = "mlflow.trace.archivalFailure";
 export const TRACE_EXPERIMENT_RETENTION_TAG = "mlflow.trace.archivalRetention";
 export const TRACE_EXPERIMENT_ARCHIVE_NOW_TAG = "mlflow.trace.archiveNow";
 
-export class MalformedTraceArchiveError extends Error {}
+export { MalformedTraceArchiveError } from '../error-definitions.js';
 
-export class UnsupportedTraceArchiveError extends Error {}
+export { UnsupportedTraceArchiveError } from '../error-definitions.js';
 
 export function normalizeTraceArchivalWorkspaceConfig(value: unknown): MlflowTraceArchivalWorkspaceConfig {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {

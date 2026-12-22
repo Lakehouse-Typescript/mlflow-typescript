@@ -1,4 +1,6 @@
 import type { MlflowClient } from "./client.js";
+import { recordLlmTokenUsage } from "./llm-usage.js";
+import { mapSdkPromise } from "./sdk-promise.js";
 import { beginMlflowTrace } from "./tracing.js";
 import type { MlflowTraceOptions } from "./types.js";
 
@@ -17,8 +19,12 @@ export interface OpenAITracingOptions {
 
 const ENDPOINTS: Readonly<Record<string, string>> = {
   "chat.completions.create": "chat.completions",
+  "chat.completions.parse": "chat.completions",
+  "chat.completions.stream": "chat.completions",
   "completions.create": "completions",
   "responses.create": "responses",
+  "responses.parse": "responses",
+  "responses.stream": "responses",
   "embeddings.create": "embeddings",
   "decisions.create": "decisions",
 };
@@ -87,14 +93,14 @@ export function tracedOpenAI<T extends object>(
   return proxyAt(openAiClient, "") as T;
 }
 
-async function invokeOpenAI(
+function invokeOpenAI(
   mlflowClient: MlflowClient,
   receiver: object,
   method: (...args: unknown[]) => unknown,
   operation: string,
   args: unknown[],
   options: OpenAITracingOptions,
-): Promise<unknown> {
+): unknown {
   const request = args[0];
   const traceOptions: MlflowTraceOptions = {
     name: `${options.namePrefix ?? "openai"}.${operation}`,
@@ -115,29 +121,32 @@ async function invokeOpenAI(
   try {
     trace = beginMlflowTrace(mlflowClient, options.experimentId, traceOptions);
   } catch (error) {
-    if (options.failOnExportError === true) throw error;
-    return await Reflect.apply(method, receiver, args);
+    if (options.failOnExportError === true) return Promise.reject(error);
+    return Reflect.apply(method, receiver, args);
   }
   setStringAttribute(trace, "gen_ai.request.model", getProperty(request, "model"));
 
   let response: unknown;
   try {
-    response = await Reflect.apply(method, receiver, args);
+    response = Reflect.apply(method, receiver, args);
   } catch (error) {
-    try {
-      await trace.fail(error);
-    } catch (exportError) {
-      throw new AggregateError([error, exportError], "The OpenAI request failed and its trace could not be exported.");
-    }
-    throw error;
+    return failOpenAI(trace, error);
   }
+  const onValue = async (value: unknown): Promise<unknown> => {
+    recordResponseAttributes(trace, value);
+    if (isAsyncIterable(value)) return wrapStream(value, trace, options);
+    await trace.finish(options.captureOutputs === false ? undefined : value);
+    return value;
+  };
+  return isPromiseLike(response)
+    ? mapSdkPromise(response, onValue, (error) => failOpenAI(trace, error), trace)
+    : isAsyncIterable(response) ? wrapStream(response, trace, options) : onValue(response);
+}
 
-  recordResponseAttributes(trace, response);
-  if (isAsyncIterable(response)) {
-    return wrapStream(response, trace, options);
-  }
-  await trace.finish(options.captureOutputs === false ? undefined : response);
-  return response;
+async function failOpenAI(trace: ReturnType<typeof beginMlflowTrace>, error: unknown): Promise<never> {
+  try { await trace.fail(error); }
+  catch (exportError) { throw new AggregateError([error, exportError], "The OpenAI request failed and its trace could not be exported."); }
+  throw error;
 }
 
 function wrapStream(
@@ -145,26 +154,37 @@ function wrapStream(
   trace: ReturnType<typeof beginMlflowTrace>,
   options: OpenAITracingOptions,
 ): AsyncIterable<unknown> {
-  const capture = createStreamCapture(options.maxStreamEvents ?? 10_000);
-  const iterator = source[Symbol.asyncIterator]();
+  const capture = createStreamCapture(options.maxStreamEvents ?? 10_000, options.captureOutputs !== false);
+  let iterator: AsyncIterator<unknown> | undefined;
+  const getIterator = (): AsyncIterator<unknown> => iterator ??= source[Symbol.asyncIterator]();
   let settled = false;
+  let finishPromise: Promise<void> | undefined;
+  let failPromise: Promise<void> | undefined;
 
-  const finish = async (cancelled = false): Promise<void> => {
-    if (settled) return;
+  const finish = (cancelled = false): Promise<void> => {
+    if (finishPromise !== undefined) return finishPromise;
+    if (settled) return Promise.resolve();
     settled = true;
     if (capture.truncated) trace.context.setAttribute("mlflow.openai.streamTruncated", true);
     if (cancelled) trace.context.setAttribute("mlflow.openai.streamCancelled", true);
-    await trace.finish(options.captureOutputs === false ? undefined : capture.result());
+    finishPromise = trace.finish(options.captureOutputs === false ? undefined : capture.result());
+    return finishPromise;
   };
 
-  const fail = async (error: unknown): Promise<void> => {
-    if (settled) return;
+  const fail = (error: unknown): Promise<void> => {
+    if (failPromise !== undefined) return failPromise;
+    if (settled) return Promise.resolve();
     settled = true;
-    try {
-      await trace.fail(error);
-    } catch (exportError) {
+    failPromise = trace.fail(error).catch((exportError: unknown) => {
       throw new AggregateError([error, exportError], "The OpenAI stream failed and its trace could not be exported.");
-    }
+    });
+    return failPromise;
+  };
+
+  const recordEvent = (value: unknown): void => {
+    if (settled) return;
+    capture.add(value);
+    recordResponseAttributes(trace, value);
   };
 
   const wrappedIterator: AsyncIterableIterator<unknown> = {
@@ -174,7 +194,7 @@ function wrapStream(
     async next() {
       let result: IteratorResult<unknown>;
       try {
-        result = await iterator.next();
+        result = await getIterator().next();
       } catch (error) {
         await fail(error);
         throw error;
@@ -182,17 +202,17 @@ function wrapStream(
       if (result.done) {
         await finish();
       } else {
-        capture.add(result.value);
-        recordResponseAttributes(trace, result.value);
+        recordEvent(result.value);
       }
       return result;
     },
     async return(value?: unknown) {
       let result: IteratorResult<unknown>;
       try {
-        result = iterator.return === undefined
+        const current = getIterator();
+        result = current.return === undefined
           ? { done: true, value }
-          : await iterator.return(value);
+          : await current.return(value);
       } catch (error) {
         await fail(error);
         throw error;
@@ -201,25 +221,33 @@ function wrapStream(
       return result;
     },
     async throw(error?: unknown) {
-      if (iterator.throw === undefined) {
+      const current = getIterator();
+      if (current.throw === undefined) {
         await fail(error);
         throw error;
       }
       let result: IteratorResult<unknown>;
       try {
-        result = await iterator.throw(error);
+        result = await current.throw(error);
       } catch (streamError) {
         await fail(streamError);
         throw streamError;
       }
       if (result.done) await finish();
       else {
-        capture.add(result.value);
-        recordResponseAttributes(trace, result.value);
+        recordEvent(result.value);
       }
       return result;
     },
   };
+
+  const on = getProperty(source, "on");
+  if (typeof on === "function") {
+    for (const event of ["chunk", "event"]) Reflect.apply(on, source, [event, recordEvent]);
+    Reflect.apply(on, source, ["error", (error: unknown) => { void fail(error).catch(() => undefined); }]);
+    Reflect.apply(on, source, ["abort", () => { void finish(true).catch(() => undefined); }]);
+    Reflect.apply(on, source, ["end", () => { void finish().catch(() => undefined); }]);
+  }
 
   const streamProxy = new Proxy(source as object, {
     get(target, property) {
@@ -228,7 +256,17 @@ function wrapStream(
         return () => readableStreamFrom(wrappedIterator);
       }
       const value = Reflect.get(target, property, target) as unknown;
-      return typeof value === "function" ? value.bind(target) : value;
+      if (["finalChatCompletion", "finalResponse", "finalContent", "done"].includes(String(property)) && typeof value === "function") {
+        return (...args: unknown[]) => Promise.resolve(Reflect.apply(value, target, args)).then(
+          async (result: unknown) => { await finish(); return result; },
+          async (error: unknown) => { await fail(error); throw error; },
+        );
+      }
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        const result: unknown = Reflect.apply(value, target, args);
+        return result === target ? streamProxy : result;
+      };
     },
   });
   return streamProxy as AsyncIterable<unknown>;
@@ -261,9 +299,10 @@ interface OpenAIStreamCapture {
   result(): unknown;
 }
 
-function createStreamCapture(maxEvents: number): OpenAIStreamCapture {
+function createStreamCapture(maxEvents: number, captureOutputs: boolean): OpenAIStreamCapture {
   const events: unknown[] = [];
   const outputText: string[] = [];
+  const seen = new WeakSet<object>();
   let completedResponse: unknown;
   let truncated = false;
   return {
@@ -274,6 +313,11 @@ function createStreamCapture(maxEvents: number): OpenAIStreamCapture {
     get truncated() { return truncated; },
     set truncated(value: boolean) { truncated = value; },
     add(value) {
+      if (value !== null && typeof value === "object") {
+        if (seen.has(value)) return;
+        seen.add(value);
+      }
+      if (!captureOutputs) return;
       if (events.length < maxEvents) events.push(value);
       else truncated = true;
       const type = getProperty(value, "type");
@@ -312,17 +356,9 @@ function createStreamCapture(maxEvents: number): OpenAIStreamCapture {
 }
 
 function recordResponseAttributes(trace: ReturnType<typeof beginMlflowTrace>, response: unknown): void {
-  setStringAttribute(trace, "gen_ai.response.model", getProperty(response, "model"));
-  const usage = getProperty(response, "usage");
-  for (const [sourceName, attributeName] of [
-    ["prompt_tokens", "gen_ai.usage.input_tokens"],
-    ["input_tokens", "gen_ai.usage.input_tokens"],
-    ["completion_tokens", "gen_ai.usage.output_tokens"],
-    ["output_tokens", "gen_ai.usage.output_tokens"],
-  ]) {
-    const value = getProperty(usage, sourceName);
-    if (typeof value === "number" && Number.isFinite(value)) trace.context.setAttribute(attributeName, value);
-  }
+  const nested = getProperty(response, "response");
+  setStringAttribute(trace, "gen_ai.response.model", getProperty(nested, "model") ?? getProperty(response, "model"));
+  recordLlmTokenUsage(trace, getProperty(nested, "usage") ?? getProperty(response, "usage"), "openai");
 }
 
 function setStringAttribute(trace: ReturnType<typeof beginMlflowTrace>, name: string, value: unknown): void {
@@ -342,4 +378,9 @@ function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
   return value !== null
     && typeof value === "object"
     && typeof Reflect.get(value, Symbol.asyncIterator) === "function";
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return value !== null && (typeof value === "object" || typeof value === "function")
+    && typeof getProperty(value, "then") === "function";
 }

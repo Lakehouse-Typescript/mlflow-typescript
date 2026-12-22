@@ -5,17 +5,24 @@ import { isAbsolute, posix, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { gunzipSync, inflateSync } from "node:zlib";
+import { parseJsonWithInt64 } from "../mlflow-json.js";
+import { issueCheckpointTag, issueScheduleStateTag, issueScheduleTag } from "./issue-schedule-tags.js";
 import type { CreateEvaluationDatasetOptions, CreateLoggedModelOptions, CreateMlflowMcpAccessEndpointOptions, CreateMlflowMcpServerOptions, CreateMlflowMcpServerVersionOptions, CreateMlflowSkillBulkRegistration, CreateMlflowWebhookOptions, CreateMlflowWorkspaceOptions, DatasetInput, DatasetSummary, Experiment, ExperimentTag, FileInfo, ListMlflowWebhooksOptions, LoggedModel, LoggedModelDatasetFilter, LoggedModelOrderBy, LoggedModelParameter, LoggedModelStatus, LoggedModelTag, Metric, MetricWithRunId, MlflowEvaluationDataset, MlflowEvaluationDatasetRecord, MlflowEvaluationDatasetRecordInput, MlflowMcpAccessEndpoint, MlflowMcpIcon, MlflowMcpServer, MlflowMcpServerVersion, MlflowMcpStatus, MlflowMcpTool, MlflowMcpTransportType, MlflowPrompt, MlflowPromptTemplate, MlflowPromptVersionData, MlflowScorerVersion, MlflowSkill, MlflowSkillIcon, MlflowSkillInitialStatus, MlflowSkillRemoteSourceType, MlflowSkillSourceType, MlflowSkillStatus, MlflowSkillVersion, MlflowTrace, MlflowWebhook, MlflowWebhookEventInput, MlflowWebhookEventName, MlflowWebhookStatus, MlflowWorkspace, MlflowWorkspaceAccessRole, MlflowWorkspaceAccessToken, MlflowWorkspaceAccessTokenWithSecret, ModelInput, ModelOutput, ModelVersion, ModelVersionTag, OtlpKeyValue, OtlpSpan, QueryTraceMetricsOptions, RegisterPromptOptions, RegisteredModel, Run, RunInfo, RunInputs, RunOutputs, RunTag, SearchEvaluationDatasetsOptions, SearchMlflowMcpAccessEndpointsOptions, SearchMlflowMcpRegistryOptions, SearchMlflowSkillsOptions, SearchPromptVersionsOptions, SearchPromptsOptions, TraceAssessment, TraceAssessmentError, TraceAssessmentExpectation, TraceAssessmentFeedback, TraceAssessmentSource, TraceAssessmentValue, TraceFilterCorrelationResult, TraceInfoV2, TraceInfoV3, TraceMetricDataPoint, TraceMetricViewType, TraceState, TraceStatus, UpdateMlflowWebhookOptions, UpdateMlflowMcpAccessEndpointOptions, UpdateMlflowMcpServerOptions, UpdateMlflowMcpServerVersionOptions } from "../types.js";
 import type { AddMlflowReviewQueueItemsOptions, CreateLabelSchemaOptions, CreateMlflowReviewQueueOptions, ListLabelSchemasOptions, ListMlflowReviewQueueItemsOptions, ListMlflowReviewQueuesOptions, MlflowLabelSchema, MlflowLabelSchemaInput, MlflowLabelSchemaType, MlflowReviewQueue, MlflowReviewQueueItem, MlflowReviewQueueStatus, UpdateLabelSchemaOptions, UpdateMlflowReviewQueueOptions } from "../types.js";
 import type { CreateMlflowIssueOptions, MlflowIssue, MlflowIssueDetectionRun, MlflowIssueDetectionStatus, MlflowIssueSeverity, MlflowIssueStatus, SearchMlflowIssuesOptions, UpdateMlflowIssueOptions } from "../types.js";
 import type { CreateMlflowIssueDetectionScheduleOptions, MlflowIssueDetectionSchedule, UpdateMlflowIssueDetectionScheduleOptions } from "../types.js";
 import type { CreateMlflowPromptOptimizationJobOptions, MlflowPromptOptimizationConfig, MlflowPromptOptimizationJob, MlflowPromptOptimizationProgress, MlflowPromptOptimizationScore, MlflowPromptOptimizationStatus, MlflowPromptOptimizationTag } from "../types.js";
 import type { UpdateMlflowWorkspaceOptions } from "../types.js";
+import type { MlflowOnlineScoringConfig } from "../types.js";
 import { compileFilter, compileOrderBy } from "./filter.js";
 import { otlpAttributeValue, parseOtlpJson, parseOtlpProtobuf, type ParsedOtlpSpan } from "./otlp.js";
 import { invalidParameter, missingResource, MlflowServiceError } from "./service-error.js";
 import { compileTraceFilter, compileTraceOrderBy } from "./trace-filter.js";
+import { assessmentSearchValues, indexSpanAttributes, initializeTraceSearchIndex, spanAttributeKeyHash } from "./trace-search-index.js";
 import { aggregateTraceMetricSamples, normalizeTraceMetricQuery, type TraceMetricSample } from "./trace-metrics.js";
+import { aggregateTraceCost, aggregateTraceUsage, extractSpanUsage, parseUsage, traceUsageAttributeKeys, type TraceUsageSpan } from "./trace-usage.js";
+import { telemetrySpanType, telemetryString } from "./trace-telemetry.js";
+import { ModelPriceCatalog } from "./model-pricing.js";
 import { normalizeReviewItemIds, normalizeReviewItemType, normalizeReviewQueueName, normalizeReviewQueueOwner, normalizeReviewQueueStatus, normalizeReviewSchemaIds, normalizeReviewUser, normalizeReviewUsers, validateReviewQueue } from "./review-queues.js";
 import { normalizeWebhookEvents, validateWebhookMetadata, WebhookSecretVault, webhookEventDescriptor, type MlflowWebhookDeliveryTarget } from "./webhooks.js";
 import { createMlflowDatabase, sqlitePathFromUri, type MlflowDatabase } from "./database.js";
@@ -49,6 +56,8 @@ import {
 } from "./trace-archival.js";
 import type { SkillContentFile } from "./skill-content.js";
 
+const tracePriceCatalog = new ModelPriceCatalog();
+
 export interface MlflowStoreOptions {
   backendStoreUri?: string;
   databaseSchema?: string;
@@ -60,6 +69,13 @@ export interface MlflowStoreOptions {
   s3ArtifactStoreOptions?: S3MlflowArtifactStoreOptions;
   webhookSecretEncryptionKey?: string;
   webhookSecretKeyPath?: string;
+}
+
+export interface ProxiedTraceArtifact {
+  traceId: string;
+  experimentId: string;
+  artifactUri: string;
+  artifactPath: string;
 }
 
 export interface MlflowGarbageCollectionOptions {
@@ -120,6 +136,22 @@ export interface TraceSearchOptions {
   pageToken?: string;
 }
 
+export interface OnlineScoringTask {
+  config: MlflowOnlineScoringConfig;
+  traceId: string;
+  leaseToken: string;
+  attempts: number;
+}
+
+interface OnlineScoringConfigRow {
+  config_id: string;
+  scorer_id: string;
+  experiment_id: number | string;
+  sample_rate: number;
+  filter_string: string | null;
+  created_time: number;
+}
+
 export interface LoggedModelSearchOptions {
   experimentIds: string[];
   filter?: string;
@@ -139,6 +171,10 @@ export interface CreateIssueDetectionRunOptions {
   filterString?: string;
   traceIds?: string[];
   idempotencyToken?: string;
+  uiCategories?: string[];
+  exclusive?: boolean;
+  ownerId: string;
+  leaseUntil: number;
 }
 
 export interface CreateIssueDetectionRunResult {
@@ -317,6 +353,8 @@ interface MetricRow {
   dataset_digest: string | null;
 }
 
+type StoredMetric = Pick<MetricRow, "key" | "value" | "is_nan" | "timestamp" | "step" | "model_id" | "dataset_name" | "dataset_digest">;
+
 interface ModelRow {
   name: string;
   description: string;
@@ -334,6 +372,7 @@ interface VersionRow {
   last_stage_transition_timestamp: number;
   description: string;
   source: string;
+  storage_location: string | null;
   run_id: string | null;
   status: string;
   status_message: string;
@@ -785,7 +824,7 @@ export class MlflowStore {
       "SELECT 1 FROM experiments WHERE experiment_id <> 0 LIMIT 1",
       ...[
         "runs", "traces", "trace_exports", "registered_models", "logged_models", "scorers", "prompts",
-        "prompt_optimization_jobs", "evaluation_datasets", "skills", "mcp_servers", "webhooks", "issues",
+        "prompt_optimization_jobs", "scorer_invocation_jobs", "evaluation_datasets", "skills", "mcp_servers", "webhooks", "issues",
         "review_queues", "issue_detection_schedules", "gateway_secrets", "gateway_model_definitions", "gateway_endpoints", "gateway_guardrails",
         "gateway_budget_policies",
       ].map((table) => `SELECT 1 FROM ${table} LIMIT 1`),
@@ -980,6 +1019,7 @@ export class MlflowStore {
         start_time_unix_nano TEXT NOT NULL,
         end_time_unix_nano TEXT NOT NULL,
         status_code INTEGER,
+        search_index_version INTEGER NOT NULL DEFAULT 0,
         resource_attributes_json TEXT NOT NULL DEFAULT '[]',
         scope_json TEXT NOT NULL DEFAULT '{}',
         span_json TEXT NOT NULL,
@@ -987,6 +1027,15 @@ export class MlflowStore {
       );
       CREATE INDEX IF NOT EXISTS trace_spans_name_idx ON trace_spans(name, trace_id);
       CREATE INDEX IF NOT EXISTS trace_spans_type_idx ON trace_spans(span_type, trace_id);
+      CREATE TABLE IF NOT EXISTS trace_span_search_attributes (
+        trace_id TEXT NOT NULL,
+        span_id TEXT NOT NULL,
+        key_hash TEXT NOT NULL,
+        attribute_key TEXT NOT NULL,
+        attribute_value TEXT NOT NULL,
+        PRIMARY KEY (trace_id, span_id, key_hash),
+        FOREIGN KEY (trace_id, span_id) REFERENCES trace_spans(trace_id, span_id) ON DELETE CASCADE
+      );
       CREATE TABLE IF NOT EXISTS trace_tags (
         trace_id TEXT NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
         key TEXT NOT NULL,
@@ -1012,6 +1061,9 @@ export class MlflowStore {
         create_time TEXT NOT NULL,
         last_update_time TEXT NOT NULL,
         valid INTEGER NOT NULL DEFAULT 1,
+        search_type TEXT,
+        search_value_json TEXT,
+        search_numeric_value REAL,
         overrides TEXT,
         assessment_json TEXT NOT NULL
       );
@@ -1060,7 +1112,9 @@ export class MlflowStore {
         status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed', 'canceled')),
         start_time INTEGER NOT NULL,
         end_time INTEGER,
-        error_message TEXT
+        error_message TEXT,
+        owner_id VARCHAR(64),
+        lease_until BIGINT
       );
       CREATE UNIQUE INDEX IF NOT EXISTS issue_detection_runs_idempotency_idx
         ON issue_detection_runs(experiment_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
@@ -1080,6 +1134,11 @@ export class MlflowStore {
       );
       CREATE INDEX IF NOT EXISTS issue_detection_schedules_due_idx
         ON issue_detection_schedules(enabled, next_run_time_ms);
+      CREATE TABLE IF NOT EXISTS issue_schedule_authorizations (
+        experiment_id INTEGER PRIMARY KEY REFERENCES experiments(experiment_id) ON DELETE CASCADE,
+        schedule_hash VARCHAR(64) NOT NULL,
+        principal_json TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS trace_tags_key_value_idx ON trace_tags(key, value, trace_id);
       CREATE INDEX IF NOT EXISTS trace_metadata_key_value_idx ON trace_metadata(key, value, trace_id);
       CREATE TABLE IF NOT EXISTS registered_models (
@@ -1104,6 +1163,7 @@ export class MlflowStore {
         last_stage_transition_timestamp INTEGER NOT NULL DEFAULT 0,
         description TEXT NOT NULL DEFAULT '',
         source TEXT NOT NULL,
+        storage_location TEXT,
         run_id TEXT,
         status TEXT NOT NULL DEFAULT 'READY',
         status_message TEXT NOT NULL DEFAULT '',
@@ -1183,6 +1243,27 @@ export class MlflowStore {
       );
       CREATE INDEX IF NOT EXISTS scorer_versions_latest_idx
         ON scorer_versions(scorer_id, scorer_version DESC);
+      CREATE TABLE IF NOT EXISTS online_scoring_configs (
+        config_id TEXT PRIMARY KEY,
+        scorer_id TEXT NOT NULL UNIQUE REFERENCES scorers(scorer_id) ON DELETE CASCADE,
+        experiment_id INTEGER NOT NULL,
+        sample_rate DOUBLE PRECISION NOT NULL,
+        filter_string TEXT,
+        created_time INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS online_scoring_tasks (
+        config_id TEXT NOT NULL REFERENCES online_scoring_configs(config_id) ON DELETE CASCADE,
+        trace_id TEXT NOT NULL,
+        state TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        available_at INTEGER NOT NULL,
+        lease_token TEXT,
+        lease_until INTEGER,
+        error_message TEXT,
+        PRIMARY KEY(config_id, trace_id)
+      );
+      CREATE INDEX IF NOT EXISTS online_scoring_tasks_ready_idx
+        ON online_scoring_tasks(state, available_at, lease_until);
       CREATE TABLE IF NOT EXISTS prompts (
         name TEXT PRIMARY KEY,
         description TEXT NOT NULL DEFAULT '',
@@ -1236,6 +1317,20 @@ export class MlflowStore {
         ON prompt_optimization_jobs(experiment_id, creation_timestamp_ms DESC, job_id DESC);
       CREATE INDEX IF NOT EXISTS prompt_optimization_jobs_status_idx
         ON prompt_optimization_jobs(status, creation_timestamp_ms);
+      CREATE TABLE IF NOT EXISTS scorer_invocation_jobs (
+        job_id TEXT PRIMARY KEY,
+        experiment_id INTEGER NOT NULL REFERENCES experiments(experiment_id) ON DELETE CASCADE,
+        run_id VARCHAR(64),
+        status TEXT NOT NULL,
+        result_json TEXT,
+        error_message TEXT,
+        progress INTEGER NOT NULL,
+        total INTEGER NOT NULL,
+        progress_updated_at BIGINT NOT NULL,
+        owner_id TEXT NOT NULL,
+        lease_until BIGINT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS scorer_invocation_owner_idx ON scorer_invocation_jobs(owner_id, status);
       CREATE TABLE IF NOT EXISTS skills (
         workspace TEXT NOT NULL DEFAULT 'default',
         organization TEXT NOT NULL DEFAULT '',
@@ -1441,14 +1536,18 @@ export class MlflowStore {
         ON evaluation_dataset_records(dataset_id, created_time, dataset_record_id);
     `));
 
+    await initializeTraceSearchIndex(this.db);
     await ensureMetricNaNColumn(this.db);
     await ensureRunMetadataColumns(this.db);
+    await ensureScorerInvocationRunColumn(this.db);
+    await ensureIssueDetectionLeaseColumns(this.db);
     await ensureWorkspaceTraceArchivalConfigColumn(this.db);
     await ensureModelVersionStageTransitionColumn(this.db);
+    await ensureModelVersionStorageLocationColumn(this.db);
     await ensureRegisteredModelDeploymentJobIdColumn(this.db);
     await (this.db.exec(`
-      CREATE INDEX IF NOT EXISTS model_versions_stage_transition_idx
-      ON model_versions(last_stage_transition_timestamp DESC, name ASC, version DESC)
+      CREATE INDEX IF NOT EXISTS model_versions_updated_idx
+      ON model_versions(last_updated_timestamp DESC, name ASC, version DESC)
     `));
 
     await (this.backfillTraceExportMembers());
@@ -1458,10 +1557,28 @@ export class MlflowStore {
       INSERT OR IGNORE INTO workspaces (name, description, default_artifact_root, creation_timestamp, last_update_timestamp)
       VALUES ('default', '', NULL, ?, ?)
     `).run(now, now));
-    await (this.db.prepare(`
-      INSERT OR IGNORE INTO experiments (experiment_id, name, artifact_location, lifecycle_stage, creation_time, last_update_time)
-      VALUES (0, 'Default', 'mlflow-artifacts:/0', 'active', ?, ?)
-    `).run(now, now));
+    const insertDefaultExperiment = async (): Promise<void> => {
+      await this.db.prepare(`
+        INSERT OR IGNORE INTO experiments (experiment_id, name, artifact_location, lifecycle_stage, creation_time, last_update_time)
+        VALUES (0, 'Default', 'mlflow-artifacts:/0', 'active', ?, ?)
+      `).run(now, now);
+    };
+    if (this.db.dialect === "mysql") {
+      await this.db.transaction(async () => {
+        const row = await this.db.prepare("SELECT @@SESSION.sql_mode AS sql_mode").get<{ sql_mode: string }>();
+        const mode = row?.sql_mode ?? "";
+        const modes = mode.split(",").filter(Boolean);
+        if (!modes.includes("NO_AUTO_VALUE_ON_ZERO")) modes.push("NO_AUTO_VALUE_ON_ZERO");
+        await this.db.prepare("SET SESSION sql_mode = ?").run(modes.join(","));
+        try {
+          await insertDefaultExperiment();
+        } finally {
+          await this.db.prepare("SET SESSION sql_mode = ?").run(mode);
+        }
+      })();
+    } else {
+      await insertDefaultExperiment();
+    }
   }
 
   private async backfillTraceExportMembers(): Promise<void> {
@@ -1486,7 +1603,7 @@ export class MlflowStore {
             ? inflateSync(source, { maxOutputLength: 256 * 1024 * 1024 })
             : source;
         const spans = row.content_type === "application/json"
-          ? parseOtlpJson(JSON.parse(payload.toString("utf8")))
+          ? parseOtlpJson(parseJsonWithInt64(payload.toString("utf8")))
           : parseOtlpProtobuf(payload);
         const traceIds = new Set(spans.map((entry) => `tr-${entry.span.traceId.toLowerCase()}`));
         for (const traceId of traceIds) {
@@ -2222,6 +2339,17 @@ export class MlflowStore {
       : createHash("sha256").update(token).digest("hex");
     const startTime = Date.now();
     const transaction = this.db.transaction(async () => {
+      if (options.uiCategories !== undefined || options.exclusive === true) {
+        if (this.db.dialect !== "sqlite") {
+          await this.db.prepare("SELECT experiment_id FROM experiments WHERE experiment_id = ? FOR UPDATE").get(experiment.experiment_id);
+        }
+        const running = await this.db.prepare(
+          "SELECT run_id FROM issue_detection_runs WHERE experiment_id = ? AND status = 'running' LIMIT 1",
+        ).get(experiment.experiment_id) as { run_id: string } | undefined;
+        if (running !== undefined) {
+          throw new MlflowServiceError("RESOURCE_ALREADY_EXISTS", 409, "Issue detection is already running for this experiment.");
+        }
+      }
       if (idempotencyKey !== undefined) {
         const previous = await (this.db.prepare(`
           SELECT run_id FROM issue_detection_runs WHERE experiment_id = ? AND idempotency_key = ?
@@ -2242,12 +2370,16 @@ export class MlflowStore {
         { key: "model", value: model },
         ...(traceIds.length === 0 ? [] : [{ key: "total_traces", value: String(traceIds.length) }]),
         ...(idempotencyKey === undefined ? [] : [{ key: "mlflow.issueDetection.idempotencyKey", value: idempotencyKey }]),
+        ...(options.uiCategories === undefined ? [] : [
+          { key: "categories", value: options.uiCategories.join(",") },
+          { key: "mlflow.issueDetection.jobId", value: "issue_" + runId },
+        ]),
       ]));
       await (this.db.prepare(`
         INSERT INTO issue_detection_runs (
           run_id, experiment_id, model, filter_string, trace_ids_json, idempotency_key,
-          status, start_time, end_time, error_message
-        ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, NULL, NULL)
+          status, start_time, end_time, error_message, owner_id, lease_until
+        ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, NULL, NULL, ?, ?)
       `).run(
         runId,
         experiment.experiment_id,
@@ -2256,6 +2388,8 @@ export class MlflowStore {
         traceIds.length === 0 ? null : JSON.stringify(traceIds),
         idempotencyKey ?? null,
         startTime,
+        options.ownerId,
+        options.leaseUntil,
       ));
       return { issueDetectionRun: await (this.getIssueDetectionRun(runId)), created: true };
     });
@@ -2303,17 +2437,39 @@ export class MlflowStore {
     return await (transaction.immediate());
   }
 
-  async failInterruptedIssueDetectionRuns(): Promise<void> {
+  async renewIssueDetectionLeases(ownerId: string, leaseMs: number): Promise<Set<string>> {
+    const now = Date.now();
+    await this.db.prepare(
+      "UPDATE issue_detection_runs SET lease_until = ? WHERE owner_id = ? AND status = 'running' AND lease_until >= ?",
+    ).run(now + leaseMs, ownerId, now);
+    const rows = await this.db.prepare(
+      "SELECT run_id FROM issue_detection_runs WHERE owner_id = ? AND status = 'running' AND lease_until >= ?",
+    ).all(ownerId, now) as Array<{ run_id: string }>;
+    return new Set(rows.map((row) => row.run_id));
+  }
+
+  async ownsIssueDetectionRun(runId: string, ownerId: string): Promise<boolean> {
+    const row = await this.db.prepare(
+      "SELECT run_id FROM issue_detection_runs WHERE run_id = ? AND owner_id = ? AND status = 'running' AND lease_until >= ?",
+    ).get(runId, ownerId, Date.now());
+    return row !== undefined;
+  }
+
+  async failInterruptedIssueDetectionRuns(runId?: string): Promise<void> {
     const message = "The server restarted before issue detection completed.";
+    const endTime = Date.now();
+    const rows = await this.db.prepare(`
+      SELECT run_id FROM issue_detection_runs WHERE status = 'running'
+        AND (lease_until IS NULL OR lease_until < ?)${runId === undefined ? "" : " AND run_id = ?"}
+    `).all(...(runId === undefined ? [endTime] : [endTime, runId])) as Array<{ run_id: string }>;
+    if (rows.length === 0) return;
     const transaction = this.db.transaction(async () => {
-      const rows = await (this.db.prepare(`
-        SELECT run_id FROM issue_detection_runs WHERE status = 'running'
-      `).all()) as Array<{ run_id: string }>;
-      const endTime = Date.now();
       for (const row of rows) {
-        await (this.db.prepare(`
-          UPDATE issue_detection_runs SET status = 'failed', end_time = ?, error_message = ? WHERE run_id = ?
-        `).run(endTime, message, row.run_id));
+        const changed = await this.db.prepare(`
+          UPDATE issue_detection_runs SET status = 'failed', end_time = ?, error_message = ?
+          WHERE run_id = ? AND status = 'running' AND (lease_until IS NULL OR lease_until < ?)
+        `).run(endTime, message, row.run_id, endTime);
+        if (changed.changes !== 1) continue;
         await (this.db.prepare("UPDATE runs SET status = 'FAILED', end_time = ? WHERE run_id = ?").run(endTime, row.run_id));
         await (this.setRunTags(row.run_id, [{ key: "mlflow.issueDetection.error", value: message }]));
       }
@@ -2471,6 +2627,66 @@ export class MlflowStore {
     if (result.changes === 0) throw missingResource("Experiment tag", key);
   }
 
+  async listTaggedIssueScheduleExperiments(): Promise<Experiment[]> {
+    const rows = await this.db.prepare(
+      "SELECT e.experiment_id FROM experiments e JOIN experiment_tags t ON t.experiment_id = e.experiment_id WHERE e.lifecycle_stage = 'active' AND t.key = ?",
+    ).all(issueScheduleTag) as Array<{ experiment_id: number | string }>;
+    const experiments: Experiment[] = [];
+    for (let offset = 0; offset < rows.length; offset += 25) {
+      experiments.push(...await Promise.all(rows.slice(offset, offset + 25).map((row) => this.getExperiment(String(row.experiment_id)))));
+    }
+    return experiments;
+  }
+
+  async setIssueScheduleAuthorization(experimentId: string, schedule: string, principal: string): Promise<void> {
+    const hash = createHash("sha256").update(schedule).digest("hex");
+    await this.db.prepare(`
+      INSERT INTO issue_schedule_authorizations (experiment_id, schedule_hash, principal_json) VALUES (?, ?, ?)
+      ON CONFLICT(experiment_id) DO UPDATE SET schedule_hash = excluded.schedule_hash, principal_json = excluded.principal_json
+    `).run(experimentId, hash, principal);
+  }
+
+  async getIssueScheduleAuthorization(experimentId: string, schedule: string): Promise<string | undefined> {
+    const hash = createHash("sha256").update(schedule).digest("hex");
+    const row = await this.db.prepare(
+      "SELECT principal_json FROM issue_schedule_authorizations WHERE experiment_id = ? AND schedule_hash = ?",
+    ).get(experimentId, hash) as { principal_json: string } | undefined;
+    return row?.principal_json;
+  }
+
+  async compareIssueScheduleState(experimentId: string, schedule: string, expected: string | undefined, next: string): Promise<boolean> {
+    const transaction = this.db.transaction(async () => {
+      const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      const rows = await this.db.prepare(
+        "SELECT key, value FROM experiment_tags WHERE experiment_id = ? AND key IN (?, ?)" + lock,
+      ).all(experimentId, issueScheduleTag, issueScheduleStateTag) as Array<{ key: string; value: string }>;
+      const tags = new Map(rows.map((row) => [row.key, row.value]));
+      if (tags.get(issueScheduleTag) !== schedule || tags.get(issueScheduleStateTag) !== expected) return false;
+      await this.setExperimentTag(experimentId, issueScheduleStateTag, next);
+      return true;
+    });
+    return transaction.immediate();
+  }
+
+  async advanceIssueScheduleCheckpoint(experimentId: string, time: number, traceId: string, runId: string): Promise<void> {
+    const transaction = this.db.transaction(async () => {
+      const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      await this.db.prepare("SELECT experiment_id FROM experiments WHERE experiment_id = ?" + lock).get(experimentId);
+      const experiment = await this.getExperiment(experimentId);
+      const raw = experiment.tags?.find((tag) => tag.key === issueCheckpointTag)?.value;
+      let previous = 0;
+      try {
+        const parsed = JSON.parse(raw ?? "null") as { version?: unknown; lastScannedTraceTimeMs?: unknown } | null;
+        if (parsed?.version === 1 && Number.isSafeInteger(parsed.lastScannedTraceTimeMs)) previous = Number(parsed.lastScannedTraceTimeMs);
+      } catch { /* An unreadable checkpoint is replaced by the successful run. */ }
+      if (time <= previous) return;
+      await this.setExperimentTag(experimentId, issueCheckpointTag, JSON.stringify({
+        version: 1, lastScannedTraceTimeMs: time, lastScannedTraceId: traceId, lastRunUuid: runId, updatedAtMs: Date.now(),
+      }));
+    });
+    await transaction.immediate();
+  }
+
   async createRun(experimentId: string, options: { runName?: string; userId?: string; startTime?: number; tags?: RunTag[] } = {}): Promise<Run> {
     const experiment = await (this.getExperimentRow(experimentId));
     if (experiment.lifecycle_stage !== "active") throw new MlflowServiceError("INVALID_STATE", 400, "Runs can be created only in active experiments.");
@@ -2617,6 +2833,57 @@ export class MlflowStore {
     return row?.run_id;
   }
 
+  async findProxiedTraceArtifact(path: string, allowRoot = false): Promise<ProxiedTraceArtifact | undefined> {
+    const segments = normalizeArtifactPath(path, true).split("/").filter(Boolean);
+    for (let index = segments.length - 3; index >= 0; index -= 1) {
+      if (segments[index] !== "traces" || segments[index + 2] !== "artifacts") continue;
+      const traceId = segments[index + 1]!;
+      if (!/^tr-[a-f0-9]{32}$/.test(traceId)) continue;
+      const artifactPath = normalizeArtifactPath(segments.slice(index + 3).join("/"), true);
+      if (!allowRoot && artifactPath.length === 0) continue;
+      const artifactUri = `mlflow-artifacts:/${segments.slice(0, index + 3).join("/")}`;
+      const row = await this.db.prepare(`
+        SELECT t.experiment_id, e.artifact_location FROM traces t
+        JOIN trace_tags tag ON tag.trace_id = t.trace_id
+        JOIN experiments e ON e.experiment_id = t.experiment_id
+        WHERE t.trace_id = ? AND tag.key = ? AND tag.value = ?
+      `).get(traceId, TRACE_ARTIFACT_LOCATION_TAG, artifactUri) as { experiment_id: string | number; artifact_location: string } | undefined;
+      if (row !== undefined && appendArtifactUri(row.artifact_location, `traces/${traceId}/artifacts`) === artifactUri) {
+        return { traceId, experimentId: String(row.experiment_id), artifactUri, artifactPath };
+      }
+    }
+    return undefined;
+  }
+
+  async listProxiedTraceArtifacts(artifact: ProxiedTraceArtifact): Promise<FileInfo[]> {
+    return await this.withArtifactStoreLocation(artifact.artifactUri, async ({ store, rootKey }) =>
+      (await store.list(rootKey, artifact.artifactPath)).files);
+  }
+
+  async openProxiedTraceArtifact(artifact: ProxiedTraceArtifact): Promise<Readable> {
+    return await this.openArtifactStreamAtLocation(artifact.artifactUri, artifact.artifactPath);
+  }
+
+  async writeProxiedTraceArtifact(artifact: ProxiedTraceArtifact, bytes: Uint8Array): Promise<void> {
+    await this.withArtifactStoreLocation(artifact.artifactUri, async ({ store, rootKey }) =>
+      await store.write(rootKey, normalizeArtifactPath(artifact.artifactPath), bytes));
+  }
+
+  async writeProxiedTraceArtifactStream(artifact: ProxiedTraceArtifact, source: Readable): Promise<void> {
+    await this.withArtifactStoreLocation(artifact.artifactUri, async ({ store, rootKey }) =>
+      await writeArtifactStream(store, rootKey, normalizeArtifactPath(artifact.artifactPath), source));
+  }
+
+  async writeProxiedTraceArtifactMultipart(artifact: ProxiedTraceArtifact, partPaths: string[]): Promise<void> {
+    await this.withArtifactStoreLocation(artifact.artifactUri, async ({ store, rootKey }) =>
+      await store.writeMultipart(rootKey, normalizeArtifactPath(artifact.artifactPath), partPaths));
+  }
+
+  async deleteProxiedTraceArtifact(artifact: ProxiedTraceArtifact): Promise<void> {
+    await this.withArtifactStoreLocation(artifact.artifactUri, async ({ store, rootKey }) =>
+      await store.delete(rootKey, normalizeArtifactPath(artifact.artifactPath)));
+  }
+
   async updateRun(runId: string, options: { status?: string; endTime?: number; runName?: string }): Promise<RunInfo> {
     const row = await (this.ensureRunWritable(runId));
     const status = options.status ?? row.status;
@@ -2680,15 +2947,31 @@ export class MlflowStore {
   }
 
   async logMetric(runId: string, metric: Metric): Promise<void> {
-    await (this.ensureRunWritable(runId));
     assertMlflowName(metric.key, "Metric key");
     assertBatchStringLength(metric.key, 250, "Metric key");
     const storedValue = sanitizeTrackingMetricValue(metric.value);
-    await (this.db.prepare(`
-      INSERT INTO metrics (run_id, key, value, is_nan, timestamp, step, model_id, dataset_name, dataset_digest)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(runId, metric.key, storedValue.value, storedValue.isNaN ? 1 : 0, metric.timestamp, metric.step ?? 0, metric.model_id ?? null,
-      metric.dataset_name ?? null, metric.dataset_digest ?? null));
+    const transaction = this.db.transaction(async () => {
+      if (this.db.dialect !== "sqlite") {
+        await this.db.prepare("SELECT run_id FROM runs WHERE run_id = ? FOR UPDATE").get(runId);
+      }
+      await this.ensureRunWritable(runId);
+      const identity = [
+        runId, metric.key, storedValue.value, storedValue.isNaN ? 1 : 0, metric.timestamp, metric.step ?? 0,
+        metric.model_id ?? "", metric.dataset_name ?? "", metric.dataset_digest ?? "",
+      ];
+      const existing = await this.db.prepare(`
+        SELECT metric_id FROM metrics
+        WHERE run_id = ? AND key = ? AND value = ? AND is_nan = ? AND timestamp = ? AND step = ?
+          AND COALESCE(model_id, '') = ? AND COALESCE(dataset_name, '') = ? AND COALESCE(dataset_digest, '') = ?
+      `).get(...identity);
+      if (existing !== undefined) return;
+      await this.db.prepare(`
+        INSERT INTO metrics (run_id, key, value, is_nan, timestamp, step, model_id, dataset_name, dataset_digest)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(runId, metric.key, storedValue.value, storedValue.isNaN ? 1 : 0, metric.timestamp, metric.step ?? 0,
+        metric.model_id ?? null, metric.dataset_name ?? null, metric.dataset_digest ?? null);
+    });
+    await transaction();
   }
 
   async logParam(runId: string, key: string, value: string): Promise<void> {
@@ -2696,11 +2979,13 @@ export class MlflowStore {
     assertMlflowName(key, "Parameter key");
     assertBatchStringLength(key, 250, "Parameter key");
     assertBatchStringLength(value, 6000, "Parameter value");
-    const current = await (this.db.prepare("SELECT value FROM params WHERE run_id = ? AND key = ?").get(runId, key)) as { value: string } | undefined;
+    await this.db.prepare("INSERT OR IGNORE INTO params (run_id, key, value) VALUES (?, ?, ?)").run(runId, key, value);
+    const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+    const current = await this.db.prepare(`SELECT value FROM params WHERE run_id = ? AND key = ?${lock}`)
+      .get(runId, key) as { value: string } | undefined;
     if (current !== undefined && current.value !== value) {
       throw new MlflowServiceError("INVALID_PARAMETER_VALUE", 400, `Parameter '${key}' was already logged with a different value.`);
     }
-    await (this.db.prepare("INSERT OR IGNORE INTO params (run_id, key, value) VALUES (?, ?, ?)").run(runId, key, value));
   }
 
   async logBatch(runId: string, metrics: Metric[], params: { key: string; value: string }[], tags: RunTag[]): Promise<void> {
@@ -2709,7 +2994,11 @@ export class MlflowStore {
     if (metrics.length > 1000 || params.length > 100 || tags.length > 100 || total > 1000) {
       throw invalidParameter("Log batch exceeds MLflow's per-request entry limits.");
     }
+    if (new Set(params.map((param) => param.key)).size !== params.length) {
+      throw invalidParameter("Log batch parameter keys must be unique.");
+    }
     for (const metric of metrics) {
+      assertMlflowName(metric.key, "Metric key");
       assertBatchStringLength(metric.key, 250, "metric key");
       if (typeof metric.value !== "number" || !Number.isSafeInteger(metric.timestamp) || (metric.step !== undefined && !Number.isSafeInteger(metric.step))) {
         throw invalidParameter("Metrics require numeric values and safe integer timestamps and steps.");
@@ -2718,19 +3007,58 @@ export class MlflowStore {
     for (const param of params) {
       assertMlflowName(param.key, "Parameter key");
       assertBatchStringLength(param.key, 250, "param key");
-      assertBatchStringLength(param.value, 250, "param value");
+      assertBatchStringLength(param.value, 6000, "param value");
     }
     for (const tag of tags) {
       assertMlflowName(tag.key, "Run tag key");
       assertBatchStringLength(tag.key, 250, "tag key");
-      assertBatchStringLength(tag.value, 250, "tag value");
+      assertBatchStringLength(tag.value, 8000, "tag value");
     }
     const transaction = this.db.transaction(async () => {
-      for (const metric of metrics) await (this.logMetric(runId, metric));
+      if (metrics.length > 0) await this.logBatchMetrics(runId, metrics);
       for (const param of params) await (this.logParam(runId, param.key, param.value));
       await (this.setRunTags(runId, tags));
     });
     await (transaction());
+  }
+
+  private async logBatchMetrics(runId: string, metrics: Metric[]): Promise<void> {
+    if (this.db.dialect !== "sqlite") {
+      await this.db.prepare("SELECT run_id FROM runs WHERE run_id = ? FOR UPDATE").get(runId);
+    }
+    await this.ensureRunWritable(runId);
+    const unique = new Map<string, StoredMetric>();
+    for (const metric of metrics) {
+      const value = sanitizeTrackingMetricValue(metric.value);
+      const stored: StoredMetric = {
+        key: metric.key, value: value.value, is_nan: value.isNaN,
+        timestamp: metric.timestamp, step: metric.step ?? 0,
+        model_id: metric.model_id ?? null, dataset_name: metric.dataset_name ?? null,
+        dataset_digest: metric.dataset_digest ?? null,
+      };
+      if (!unique.has(metricStorageIdentity(stored))) unique.set(metricStorageIdentity(stored), stored);
+    }
+
+    // Bound both SQL expression depth and parameter counts on every supported backend.
+    const candidates = [...unique.values()];
+    const chunkSize = 80;
+    for (let index = 0; index < candidates.length; index += chunkSize) {
+      const chunk = candidates.slice(index, index + chunkSize);
+      const condition = `(key = ? AND value = ? AND is_nan = ? AND timestamp = ? AND step = ?
+        AND COALESCE(model_id, '') = COALESCE(?, '') AND COALESCE(dataset_name, '') = COALESCE(?, '')
+        AND COALESCE(dataset_digest, '') = COALESCE(?, ''))`;
+      const existing = await this.db.prepare(`
+        SELECT key, value, is_nan, timestamp, step, model_id, dataset_name, dataset_digest
+        FROM metrics WHERE run_id = ? AND (${chunk.map(() => condition).join(" OR ")})
+      `).all<StoredMetric>(runId, ...chunk.flatMap(metricStorageValues));
+      const existingIds = new Set(existing.map(metricStorageIdentity));
+      const pending = chunk.filter((metric) => !existingIds.has(metricStorageIdentity(metric)));
+      if (pending.length === 0) continue;
+      await this.db.prepare(`
+        INSERT INTO metrics (run_id, key, value, is_nan, timestamp, step, model_id, dataset_name, dataset_digest)
+        VALUES ${pending.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ")}
+      `).run(...pending.flatMap((metric) => [runId, ...metricStorageValues(metric)]));
+    }
   }
 
   async recordLoggedModel(runId: string, model: Record<string, unknown>): Promise<void> {
@@ -2840,9 +3168,10 @@ export class MlflowStore {
     options: { maxResults: number; startStep?: number; endStep?: number },
   ): Promise<MetricWithRunId[]> {
     if (runIds.length === 0) throw invalidParameter("At least one run_id is required.");
+    if (runIds.length > 100) throw invalidParameter("At most 100 run_ids may be provided.");
     if (metricKey.length === 0) throw invalidParameter("'metric_key' must not be empty.");
-    if (!Number.isSafeInteger(options.maxResults) || options.maxResults < 1) {
-      throw invalidParameter("'max_results' must be a positive safe integer.");
+    if (!Number.isSafeInteger(options.maxResults) || options.maxResults < 1 || options.maxResults > 2500) {
+      throw invalidParameter("'max_results' must be between 1 and 2500.");
     }
     if ((options.startStep === undefined) !== (options.endStep === undefined)) {
       throw invalidParameter("'start_step' and 'end_step' must be provided together.");
@@ -2851,50 +3180,35 @@ export class MlflowStore {
       throw invalidParameter("'end_step' must be greater than or equal to 'start_step'.");
     }
 
-    const limit = Math.min(options.maxResults, 2500);
+    const limit = options.maxResults;
     const rows: MetricWithRunId[] = [];
-    for (const runId of new Set(runIds)) {
+    for (const runId of runIds) {
       await (this.getRunRow(runId));
-      const sql = limit === 1
-        ? `
-          WITH ranked AS (
-            SELECT run_id, key, value, is_nan, timestamp, step,
-              ROW_NUMBER() OVER (ORDER BY step, timestamp, metric_id) AS point_index,
-              COUNT(*) OVER () AS point_count
-            FROM metrics
-            WHERE run_id = ? AND key = ? AND (? IS NULL OR step >= ?) AND (? IS NULL OR step <= ?)
-          )
-          SELECT run_id, key, value, is_nan, timestamp, step FROM ranked
-          WHERE point_index = point_count
-          ORDER BY point_index
-        `
-        : `
-          WITH ranked AS (
-            SELECT run_id, key, value, is_nan, timestamp, step,
-              ROW_NUMBER() OVER (ORDER BY step, timestamp, metric_id) AS point_index,
-              COUNT(*) OVER () AS point_count
-            FROM metrics
-            WHERE run_id = ? AND key = ? AND (? IS NULL OR step >= ?) AND (? IS NULL OR step <= ?)
-          )
-          SELECT run_id, key, value, is_nan, timestamp, step FROM ranked
-          WHERE point_count <= ? OR point_index = CAST(
-            ROUND(
-              ROUND((point_index - 1.0) * (? - 1) / (point_count - 1))
-              * (point_count - 1.0) / (? - 1)
-            ) AS INTEGER
-          ) + 1
-          ORDER BY point_index
-        `;
-      const values: unknown[] = [
-        runId,
-        metricKey,
-        options.startStep ?? null,
-        options.startStep ?? null,
-        options.endStep ?? null,
-        options.endStep ?? null,
-      ];
-      if (limit > 1) values.push(limit, limit, limit);
+    }
+    for (const runId of runIds) {
+      // Match the SQL tracking store: keep the first point in each NTILE bucket
+      // and the final point of the full history.
+      const hasRange = options.startStep !== undefined && options.endStep !== undefined;
+      const sql = `
+        WITH bucketed AS (
+          SELECT run_id, key, value, is_nan, timestamp, step, metric_id,
+            NTILE(${limit}) OVER (ORDER BY step, timestamp, value, is_nan, metric_id) AS bucket,
+            ROW_NUMBER() OVER (ORDER BY step DESC, timestamp DESC, value DESC, is_nan DESC, metric_id DESC) AS reverse_index
+          FROM metrics
+          WHERE run_id = ? AND key = ?${hasRange ? " AND step >= ? AND step <= ?" : ""}
+        ), ranked AS (
+          SELECT run_id, key, value, is_nan, timestamp, step, metric_id, reverse_index,
+            ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY step, timestamp, value, is_nan, metric_id) AS bucket_index
+          FROM bucketed
+        )
+        SELECT run_id, key, value, is_nan, timestamp, step FROM ranked
+        WHERE bucket_index = 1 OR reverse_index = 1
+        ORDER BY step, timestamp, value, is_nan, metric_id
+      `;
+      const values: unknown[] = [runId, metricKey];
+      if (hasRange) values.push(options.startStep, options.endStep);
       const result = await (this.db.prepare(sql).all(...values)) as Array<Pick<MetricRow, "run_id" | "key" | "value" | "is_nan" | "timestamp" | "step">>;
+      if (result.length > limit) result.splice(result.length - 2, 1);
       rows.push(...result.map((row) => ({
         run_id: row.run_id,
         key: row.key,
@@ -2926,6 +3240,16 @@ export class MlflowStore {
       const entries = groupedSpans.get(traceId) ?? [];
       entries.push(parsed);
       groupedSpans.set(traceId, entries);
+    }
+
+    // Resolve catalog prices before opening the database transaction.
+    for (const batch of chunks(options.spans, 32)) {
+      await Promise.all(batch.map(async ({ span }) => {
+        const attributes = getSpanAttributeMap(span);
+        if (attributes.has("mlflow.llm.cost") || telemetrySpanType(attributes) === "AGENT") return;
+        const cost = await tracePriceCatalog.calculate(traceModelName(attributes), extractSpanUsage(attributes), traceModelProvider(attributes));
+        if (cost !== undefined) span.attributes.push({ key: "mlflow.llm.cost", value: { stringValue: JSON.stringify(cost) } });
+      }));
     }
 
     const transaction = this.db.transaction(async () => {
@@ -3001,9 +3325,23 @@ export class MlflowStore {
         for (const parsed of spans) {
           const span = parsed.span;
           const attributes = getSpanAttributeMap(span);
-          const spanType = attributes.get("mlflow.spanType")
-            ?? attributes.get("openinference.span.kind")
-            ?? (attributes.has("gen_ai.operation.name") ? "LLM" : null);
+          const spanType = telemetryString(attributes.get("mlflow.spanType")) ?? null;
+          const translatedType = telemetrySpanType(attributes);
+          if (translatedType !== null && translatedType !== spanType) {
+            span.attributes = span.attributes.filter((entry) => entry.key !== "mlflow.spanType");
+            span.attributes.push({ key: "mlflow.spanType", value: { stringValue: translatedType } });
+          }
+          const usage = extractSpanUsage(attributes);
+          if (!attributes.has("mlflow.chat.tokenUsage") && usage !== undefined) {
+            span.attributes.push({ key: "mlflow.chat.tokenUsage", value: { stringValue: JSON.stringify(usage) } });
+          }
+          for (const [key, aliases] of [
+            ["mlflow.llm.model", ["llm.response.model_name", "llm.model_name", "llm.request.model_name", "gen_ai.response.model", "gen_ai.request.model"]],
+            ["mlflow.llm.provider", ["llm.provider", "gen_ai.provider.name", "gen_ai.system"]],
+          ] as const) {
+            const value = firstAttribute(attributes, aliases);
+            if (!attributes.has(key) && value !== undefined) span.attributes.push({ key, value: { stringValue: value } });
+          }
           const statusCode = span.status?.code === 2 || attributes.has("error.type") ? 2 : span.status?.code ?? null;
           await (insertSpan.run(
             traceId,
@@ -3018,6 +3356,7 @@ export class MlflowStore {
             JSON.stringify(parsed.scope),
             JSON.stringify(span),
           ));
+          await indexSpanAttributes(this.db, traceId, span);
         }
 
         const aggregate = await (this.db.prepare(`
@@ -3045,6 +3384,16 @@ export class MlflowStore {
           scope: JSON.parse(fallbackRow.scope_json) as ParsedOtlpSpan["scope"],
         };
         const summary = summarizePersistedTrace(root, aggregate.start_ns, aggregate.end_ns, aggregate.has_error === 1, options.runId ?? existing?.run_id ?? undefined);
+        const sessionId = spans.map((item) => getSpanAttributeMap(item.span))
+          .map((attributes) => telemetryString(attributes.get("session.id") ?? attributes.get("gen_ai.conversation.id")))
+          .find((value) => value !== undefined && value.length > 0);
+        if (sessionId !== undefined) {
+          if (sessionId.length > 250) throw invalidParameter("Session ID must be at most 250 characters.");
+          const storedSession = await this.db.prepare(
+            "SELECT value FROM trace_metadata WHERE trace_id = ? AND key = 'mlflow.trace.session'",
+          ).get(traceId);
+          if (storedSession === undefined) summary.metadata["mlflow.trace.session"] = sessionId;
+        }
         await (this.db.prepare(`
           UPDATE traces SET
             run_id = COALESCE(run_id, ?),
@@ -3069,7 +3418,12 @@ export class MlflowStore {
           now,
           traceId,
         ));
-        if (summary.runId !== undefined) summary.metadata.run_id = summary.runId;
+        if (summary.runId !== undefined) {
+          summary.metadata.run_id = summary.runId;
+          summary.metadata["mlflow.sourceRun"] = summary.runId;
+        }
+        delete summary.tags[TRACE_ARTIFACT_LOCATION_TAG];
+        summary.tags[TRACE_SPANS_LOCATION_TAG] = "TRACKING_STORE";
         await (this.upsertTraceKeyValues("trace_metadata", traceId, summary.metadata));
         await (this.upsertTraceKeyValues("trace_tags", traceId, summary.tags));
         await (this.db.prepare("INSERT OR IGNORE INTO trace_export_members (export_id, trace_id) VALUES (?, ?)").run(exportId, traceId));
@@ -3085,6 +3439,8 @@ export class MlflowStore {
     const traceId = `tr-${randomUUID().replaceAll("-", "")}`;
     const metadataValues = { ...metadata };
     const tagValues = { ...tags };
+    delete tagValues[TRACE_SPANS_LOCATION_TAG];
+    tagValues[TRACE_ARTIFACT_LOCATION_TAG] = appendArtifactUri(experiment.artifact_location, `traces/${traceId}/artifacts`);
     const tagName = tagValues["mlflow.traceName"];
     const name = metadataValues["mlflow.traceName"] ?? tagName ?? "trace";
     metadataValues["mlflow.traceName"] = name;
@@ -3114,6 +3470,8 @@ export class MlflowStore {
     const row = await (this.getTraceRow(requestId));
     const metadataValues = { ...metadata };
     const tagValues = { ...tags };
+    delete tagValues[TRACE_ARTIFACT_LOCATION_TAG];
+    delete tagValues[TRACE_SPANS_LOCATION_TAG];
     const tagName = tagValues["mlflow.traceName"];
     if (tagName !== undefined) metadataValues["mlflow.traceName"] = tagName;
     delete tagValues["mlflow.traceName"];
@@ -3134,7 +3492,7 @@ export class MlflowStore {
   async searchTraces(options: TraceSearchOptions): Promise<{ traces: TraceInfoV3[]; next_page_token?: string }> {
     if (options.experimentIds.length === 0) return { traces: [] };
     if (options.modelId !== undefined && options.modelId.trim().length === 0) throw invalidParameter("model_id must not be empty.");
-    const filter = compileTraceFilter(options.filter);
+    const filter = compileTraceFilter(options.filter, options.experimentIds);
     const order = compileTraceOrderBy(options.orderBy);
     const scope = scopeHash({
       domain: "trace-search",
@@ -3155,6 +3513,7 @@ export class MlflowStore {
       ...options.experimentIds,
       ...filter.parameters,
       ...(options.modelId === undefined ? [] : [options.modelId.trim()]),
+      ...order.parameters,
       limit + 1,
       offset,
     ];
@@ -3179,9 +3538,9 @@ export class MlflowStore {
     if (filterString1.trim().length === 0 || filterString2.trim().length === 0) {
       throw invalidParameter("Both trace filters are required.");
     }
-    const base = compileTraceFilter(baseFilter);
-    const filter1 = compileTraceFilter(filterString1);
-    const filter2 = compileTraceFilter(filterString2);
+    const base = compileTraceFilter(baseFilter, experimentIds);
+    const filter1 = compileTraceFilter(filterString1, experimentIds);
+    const filter2 = compileTraceFilter(filterString2, experimentIds);
     const experimentClause = experimentIds.length === 0
       ? "0 = 1"
       : `t.experiment_id IN (${experimentIds.map(() => "?").join(", ")})`;
@@ -3220,7 +3579,7 @@ export class MlflowStore {
     const query = normalizeTraceMetricQuery(options);
     const { entityFilters, traceFilters } = partitionTraceMetricFilters(query.filters, query.viewType);
     const traceFilter = compileTraceFilter(
-      traceFilters.map(normalizeTraceMetricTraceFilter).join(" AND "),
+      traceFilters.map(normalizeTraceMetricTraceFilter).join(" AND "), query.experimentIds,
     );
     const experimentClause = `t.experiment_id IN (${query.experimentIds.map(() => "?").join(", ")})`;
     const timePredicates: string[] = [];
@@ -3244,7 +3603,7 @@ export class MlflowStore {
     const metadata = new Map<string, Map<string, string>>();
     const spans = new Map<string, TraceMetricSpanRow[]>();
     const needsSpans = query.viewType === "SPANS" ||
-      (query.viewType === "TRACES" && isTokenTraceMetric(query.metricName));
+      (query.viewType === "TRACES" && (isTokenTraceMetric(query.metricName) || query.metricName === "session_count"));
 
     for (const ids of chunks(traceIds, 500)) {
       const placeholders = ids.map(() => "?").join(", ");
@@ -3284,7 +3643,10 @@ export class MlflowStore {
               ? row.execution_time_ms
               : traceTokenMetricValue(query.metricName, traceMetadata, spans.get(row.trace_id) ?? []);
         if (query.metricName === "session_count") {
-          const sessionId = traceMetadata.get("mlflow.trace.session") ?? traceMetadata.get("session.id");
+          const sessionId = traceMetadata.get("mlflow.trace.session") ?? traceMetadata.get("session.id") ??
+            (spans.get(row.trace_id) ?? []).map((span) => getSpanAttributeMap(JSON.parse(span.span_json) as OtlpSpan))
+              .map((attributes) => attributes.get("session.id") ?? attributes.get("gen_ai.conversation.id"))
+              .find((value) => value !== undefined && value.length > 0);
           samples.push({ ...(sessionId === undefined ? {} : { sessionId }), timestampMs: row.timestamp_ms, dimensions });
         } else {
           samples.push({ ...(value === undefined ? {} : { value }), timestampMs: row.timestamp_ms, dimensions });
@@ -3299,10 +3661,11 @@ export class MlflowStore {
         for (const span of traceSpans) {
           const attributes = getSpanAttributeMap(JSON.parse(span.span_json) as OtlpSpan);
           const status = span.status_code === 2 ? "ERROR" : span.status_code === 1 ? "OK" : "UNSET";
-          const modelName = firstAttribute(attributes, ["mlflow.llm.model", "gen_ai.request.model", "llm.model_name"]);
-          const modelProvider = firstAttribute(attributes, ["mlflow.llm.provider", "gen_ai.system", "llm.provider"]);
+          const modelName = traceModelName(attributes)?.slice(0, 500);
+          const modelProvider = traceModelProvider(attributes)?.slice(0, 500);
+          const spanType = span.span_type;
           const entity: Record<string, string> = { name: span.name, status };
-          if (span.span_type !== null) entity.type = span.span_type;
+          if (spanType !== null) entity.type = spanType;
           if (modelName !== undefined) entity.model_name = modelName;
           if (modelProvider !== undefined) entity.model_provider = modelProvider;
           if (!entityFilters.every((filter) => matchesTraceMetricEntityFilter(filter, entity))) continue;
@@ -3315,7 +3678,7 @@ export class MlflowStore {
             timestampMs: startTimeMs,
             dimensions: {
               span_name: entity.name,
-              span_type: span.span_type ?? undefined,
+              span_type: spanType ?? undefined,
               span_status: entity.status,
               span_model_name: modelName,
               span_model_provider: modelProvider,
@@ -3329,20 +3692,20 @@ export class MlflowStore {
       for (const ids of chunks(traceIds, 500)) {
         const placeholders = ids.map(() => "?").join(", ");
         const assessmentRows = await (this.db.prepare(`
-          SELECT trace_id, assessment_name, assessment_json FROM trace_assessments
+          SELECT trace_id, assessment_name, assessment_json, search_type FROM trace_assessments
           WHERE valid = 1 AND trace_id IN (${placeholders})
           ORDER BY trace_id, create_time, assessment_id
-        `).all(...ids)) as Array<{ trace_id: string; assessment_name: string; assessment_json: string }>;
+        `).all(...ids)) as Array<{ trace_id: string; assessment_name: string; assessment_json: string; search_type: string }>;
         for (const row of assessmentRows) {
           const trace = traceById.get(row.trace_id);
           if (trace === undefined) continue;
           const assessment = JSON.parse(row.assessment_json) as Record<string, unknown>;
-          const type = traceAssessmentType(assessment);
+          const type = row.search_type;
           const rawValue = traceAssessmentValue(assessment);
-          const valueDimension = traceMetricDimensionValue(rawValue);
+          const valueDimension = traceMetricDimensionValue(rawValue, type === "feedback");
           const entity = { name: row.assessment_name, type };
           if (!entityFilters.every((filter) => matchesTraceMetricEntityFilter(filter, entity))) continue;
-          const value = query.metricName === "assessment_count" ? 1 : typeof rawValue === "number" ? rawValue : undefined;
+          const value = query.metricName === "assessment_count" ? 1 : traceAssessmentAggregate(rawValue);
           samples.push({
             ...(value === undefined ? {} : { value }),
             timestampMs: trace.timestamp_ms,
@@ -3399,6 +3762,8 @@ export class MlflowStore {
     if (!/^tr-[a-f0-9]{32}$/.test(traceId)) throw invalidParameter("trace_id must contain 32 hexadecimal characters.");
     const metadata = { ...input.metadata };
     const tags = { ...input.tags };
+    delete tags[TRACE_SPANS_LOCATION_TAG];
+    tags[TRACE_ARTIFACT_LOCATION_TAG] = appendArtifactUri(experiment.artifact_location, `traces/${traceId}/artifacts`);
     const tagName = tags["mlflow.traceName"];
     const name = metadata["mlflow.traceName"] ?? tagName ?? "trace";
     metadata["mlflow.traceName"] = name;
@@ -3417,29 +3782,42 @@ export class MlflowStore {
       });
     });
     const transaction = this.db.transaction(async () => {
-      await (this.db.prepare(`
-        INSERT INTO traces (
-          trace_id, experiment_id, run_id, client_request_id, name, timestamp_ms,
-          execution_time_ms, status, request_preview, response_preview, creation_time, last_update_time
-        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        traceId,
-        experiment.experiment_id,
-        input.clientRequestId ?? null,
-        name,
-        input.timestampMs,
-        input.executionTimeMs,
-        input.state,
-        input.requestPreview ?? null,
-        input.responsePreview ?? null,
-        now,
-        now,
-      ));
+      const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      const existing = await this.db.prepare(`SELECT * FROM traces WHERE trace_id = ?${lock}`).get(traceId) as TraceRow | undefined;
+      if (existing === undefined) {
+        await this.db.prepare(`
+          INSERT INTO traces (
+            trace_id, experiment_id, run_id, client_request_id, name, timestamp_ms,
+            execution_time_ms, status, request_preview, response_preview, creation_time, last_update_time
+          ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(traceId, experiment.experiment_id, input.clientRequestId ?? null, name, input.timestampMs,
+          input.executionTimeMs, input.state, input.requestPreview ?? null, input.responsePreview ?? null, now, now);
+      } else {
+        if (String(existing.experiment_id) !== String(experiment.experiment_id)) {
+          throw invalidParameter(`Trace '${traceId}' already belongs to another experiment.`);
+        }
+        const location = await this.db.prepare("SELECT value FROM trace_tags WHERE trace_id = ? AND key = ?")
+          .get(traceId, TRACE_SPANS_LOCATION_TAG) as { value: string } | undefined;
+        if (location?.value === "ARCHIVE_REPO") throw new MlflowServiceError("INVALID_STATE", 400, "Archived traces cannot be updated.");
+        const hasName = input.metadata["mlflow.traceName"] !== undefined || tagName !== undefined;
+        await this.db.prepare(`
+          UPDATE traces SET client_request_id = ?, name = COALESCE(?, name), timestamp_ms = ?,
+            execution_time_ms = ?, status = ?, request_preview = COALESCE(?, request_preview),
+            response_preview = COALESCE(?, response_preview), last_update_time = ? WHERE trace_id = ?
+        `).run(input.clientRequestId ?? null, hasName ? name : null, input.timestampMs, input.executionTimeMs,
+          input.state, input.requestPreview ?? null, input.responsePreview ?? null, now, traceId);
+        if (!hasName) delete metadata["mlflow.traceName"];
+      }
       await (this.upsertTraceKeyValues("trace_metadata", traceId, metadata));
       await (this.upsertTraceKeyValues("trace_tags", traceId, tags));
       for (const assessment of assessments) {
-        if (await (this.db.prepare("SELECT 1 FROM trace_assessments WHERE assessment_id = ?").get(assessment.assessment_id)) !== undefined) {
-          throw new MlflowServiceError("ALREADY_EXISTS", 409, `Assessment '${assessment.assessment_id}' already exists.`);
+        const previous = await this.db.prepare("SELECT trace_id, assessment_json FROM trace_assessments WHERE assessment_id = ?")
+          .get(assessment.assessment_id) as { trace_id: string; assessment_json: string } | undefined;
+        if (previous !== undefined) {
+          if (previous.trace_id !== traceId) throw invalidParameter(`Assessment '${assessment.assessment_id}' belongs to another trace.`);
+          const previousAssessment = JSON.parse(previous.assessment_json) as TraceAssessment;
+          await this.updateAssessmentRow({ ...assessment, create_time: previousAssessment.create_time });
+          continue;
         }
         if (assessment.overrides !== undefined) {
           const overridden = await (this.getAssessment(traceId, assessment.overrides));
@@ -3450,10 +3828,12 @@ export class MlflowStore {
       return await (this.getTraceInfoV3(traceId));
     });
     try {
-      return await (transaction.immediate());
+      return await transaction.immediate();
     } catch (error) {
-      if (isUniqueConstraint(error)) throw new MlflowServiceError("ALREADY_EXISTS", 409, `Trace '${traceId}' already exists.`);
-      throw error;
+      if (!isUniqueConstraint(error)) throw error;
+      const existing = await this.db.prepare("SELECT trace_id FROM traces WHERE trace_id = ?").get(traceId);
+      if (existing === undefined) throw error;
+      return await transaction.immediate();
     }
   }
 
@@ -3757,6 +4137,7 @@ export class MlflowStore {
   }
 
   async setTraceTag(traceId: string, key: string, value: string): Promise<void> {
+    if (key === TRACE_ARTIFACT_LOCATION_TAG || key === TRACE_SPANS_LOCATION_TAG) throw invalidParameter("Trace storage locations are managed by the server.");
     const row = await (this.getTraceRow(traceId));
     assertMlflowName(key, "Trace tag key");
     assertBatchStringLength(key, 250, "Trace tag key");
@@ -3768,6 +4149,7 @@ export class MlflowStore {
   }
 
   async deleteTraceTag(traceId: string, key: string): Promise<void> {
+    if (key === TRACE_ARTIFACT_LOCATION_TAG || key === TRACE_SPANS_LOCATION_TAG) throw invalidParameter("Trace storage locations are managed by the server.");
     const row = await (this.getTraceRow(traceId));
     assertMlflowName(key, "Trace tag key");
     assertBatchStringLength(key, 250, "Trace tag key");
@@ -4095,6 +4477,12 @@ export class MlflowStore {
       await store.write(rootKey, normalizeArtifactPath(artifactPath), bytes));
   }
 
+  async writeArtifactStream(runId: string, artifactPath: string, source: Readable): Promise<void> {
+    const run = await this.getRunRow(runId);
+    await this.withArtifactStoreLocation(run.artifact_uri, async ({ store, rootKey }) =>
+      await writeArtifactStream(store, rootKey, normalizeArtifactPath(artifactPath), source));
+  }
+
   async writeArtifactMultipart(runId: string, artifactPath: string, partPaths: string[]): Promise<void> {
     const run = await this.getRunRow(runId);
     await this.withArtifactStoreLocation(run.artifact_uri, async ({ store, rootKey }) =>
@@ -4154,8 +4542,9 @@ export class MlflowStore {
     expiresInSeconds = 300,
   ): Promise<MlflowPresignedArtifactUrl> {
     const path = normalizeArtifactPath(artifactPath);
-    const modelVersion = await this.getModelVersion(name, version);
-    const source = modelVersion.source;
+    const row = await this.getVersionRow(name, version);
+    const modelVersion = await this.toModelVersion(row);
+    const source = /^models:\/m-[a-f\d]{32}$/i.test(row.source) ? row.source : row.storage_location || row.source;
     const runSource = /^runs:\/([^/]+)(?:\/(.*))?$/.exec(source);
     if (runSource !== null) {
       const runId = decodeArtifactUriSegment(runSource[1]!);
@@ -4215,6 +4604,8 @@ export class MlflowStore {
           expiresInSeconds,
         );
       }
+      const loggedModelId = await this.findLoggedModelIdByArtifactUri(source);
+      if (loggedModelId !== undefined) return await this.createPresignedLoggedModelArtifactDownloadUrl(loggedModelId, path, expiresInSeconds);
       if (modelVersion.run_id !== undefined) {
         const run = await this.getRunRow(modelVersion.run_id);
         const sourcePath = localArtifactPathWithinRoot(source, run.artifact_uri);
@@ -4479,6 +4870,12 @@ export class MlflowStore {
       await store.write(rootKey, normalizeArtifactPath(artifactPath), bytes));
   }
 
+  async writeLoggedModelArtifactStream(modelId: string, artifactPath: string, source: Readable): Promise<void> {
+    const row = await this.getLoggedModelRow(modelId);
+    await this.withArtifactStoreLocation(row.artifact_uri, async ({ store, rootKey }) =>
+      await writeArtifactStream(store, rootKey, normalizeArtifactPath(artifactPath), source));
+  }
+
   async writeLoggedModelArtifactMultipart(modelId: string, artifactPath: string, partPaths: string[]): Promise<void> {
     const row = await this.getLoggedModelRow(modelId);
     await this.withArtifactStoreLocation(row.artifact_uri, async ({ store, rootKey }) =>
@@ -4601,6 +4998,133 @@ export class MlflowStore {
         `).get(experimentId, name, version)) as ScorerVersionRow | undefined;
     if (row === undefined) throw missingResource("Scorer", `${name}${version === undefined ? "" : ` version ${version}`}`);
     return scorerVersionFromRow(row);
+  }
+
+  async upsertOnlineScoringConfig(
+    experimentId: string,
+    name: string,
+    sampleRate: number,
+    filterString?: string,
+    allowCustomScorer = false,
+  ): Promise<MlflowOnlineScoringConfig> {
+    if (!Number.isFinite(sampleRate) || sampleRate < 0 || sampleRate > 1) {
+      throw invalidParameter("sample_rate must be a number between 0 and 1.");
+    }
+    if (filterString !== undefined && typeof filterString !== "string") throw invalidParameter("filter_string must be a string.");
+    compileTraceFilter(filterString);
+    return await this.db.transaction(async () => {
+      const experiment = await this.getExperimentRow(experimentId);
+      if (experiment.lifecycle_stage !== "active") throw new MlflowServiceError("INVALID_STATE", 400, "The experiment is deleted.");
+      const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      await this.db.prepare(`SELECT scorer_id FROM scorers WHERE experiment_id = ? AND scorer_name = ?${lock}`).get(experimentId, name);
+      const scorer = await this.getScorer(experimentId, name);
+      if (sampleRate > 0 && !allowCustomScorer && !hasGatewayScorerModel(scorer.serialized_scorer)) {
+        throw invalidParameter("Online scoring requires a gateway model or a configured TypeScript scorer.");
+      }
+      await this.db.prepare("DELETE FROM online_scoring_configs WHERE scorer_id = ?").run(scorer.scorer_id);
+      const config: MlflowOnlineScoringConfig = {
+        online_scoring_config_id: randomUUID().replaceAll("-", ""),
+        scorer_id: scorer.scorer_id,
+        experiment_id: String(experiment.experiment_id),
+        sample_rate: sampleRate,
+        ...(filterString === undefined ? {} : { filter_string: filterString }),
+      };
+      await this.db.prepare(`
+        INSERT INTO online_scoring_configs (config_id, scorer_id, experiment_id, sample_rate, filter_string, created_time)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(config.online_scoring_config_id, config.scorer_id, config.experiment_id, sampleRate, filterString ?? null, Date.now());
+      return config;
+    })();
+  }
+
+  async getOnlineScoringConfigs(scorerIds: string[]): Promise<MlflowOnlineScoringConfig[]> {
+    const ids = [...new Set(scorerIds)];
+    if (ids.length === 0) return [];
+    if (ids.length > 1000) throw invalidParameter("At most 1000 scorer IDs may be requested.");
+    const rows = await this.db.prepare(`
+      SELECT * FROM online_scoring_configs WHERE scorer_id IN (${ids.map(() => "?").join(", ")})
+      ORDER BY scorer_id
+    `).all<OnlineScoringConfigRow>(...ids);
+    return rows.map(onlineScoringConfigFromRow);
+  }
+
+  async enqueueOnlineScoring(configId: string, completionBufferMs: number): Promise<number> {
+    return await this.db.transaction(async () => {
+      const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      const config = await this.db.prepare(`SELECT * FROM online_scoring_configs WHERE config_id = ?${lock}`)
+        .get<OnlineScoringConfigRow>(configId);
+      if (config === undefined || config.sample_rate <= 0) return 0;
+      const filter = compileTraceFilter(config.filter_string ?? undefined);
+      const traces = await this.db.prepare(`
+        SELECT t.trace_id FROM traces t
+        JOIN experiments e ON e.experiment_id = t.experiment_id
+        WHERE t.experiment_id = ? AND e.lifecycle_stage = 'active'
+          AND t.creation_time >= ? AND t.timestamp_ms <= ? AND t.status IN ('OK', 'ERROR') AND (${filter.sql})
+          AND NOT EXISTS (SELECT 1 FROM trace_metadata m WHERE m.trace_id = t.trace_id AND m.key = 'mlflow.sourceRun')
+          AND NOT EXISTS (SELECT 1 FROM online_scoring_tasks task WHERE task.config_id = ? AND task.trace_id = t.trace_id)
+        ORDER BY t.creation_time, t.trace_id LIMIT 100
+      `).all<{ trace_id: string }>(config.experiment_id, config.created_time, Date.now() - completionBufferMs, ...filter.parameters, configId);
+      const insert = this.db.prepare(`
+        INSERT INTO online_scoring_tasks (config_id, trace_id, state, attempts, available_at)
+        VALUES (?, ?, ?, 0, ?)
+      `);
+      for (const trace of traces) {
+        const fraction = createHash("sha256").update(`${trace.trace_id}:${config.scorer_id}`).digest().readUInt32BE(0) / 2 ** 32;
+        await insert.run(configId, trace.trace_id, fraction < config.sample_rate ? "pending" : "skipped", Date.now());
+      }
+      return traces.length;
+    })();
+  }
+
+  async claimOnlineScoringTask(config: MlflowOnlineScoringConfig): Promise<OnlineScoringTask | undefined> {
+    return await this.db.transaction(async () => {
+      const now = Date.now();
+      await this.db.prepare(`
+        UPDATE online_scoring_tasks SET state = 'failed', lease_token = NULL, lease_until = NULL,
+          error_message = 'Scoring lease expired.'
+        WHERE config_id = ? AND state = 'running' AND lease_until <= ? AND attempts >= 3
+      `).run(config.online_scoring_config_id, now);
+      const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      const row = await this.db.prepare(`
+        SELECT trace_id, attempts FROM online_scoring_tasks
+        WHERE config_id = ? AND attempts < 3 AND
+          ((state = 'pending' AND available_at <= ?) OR (state = 'running' AND lease_until <= ?))
+        ORDER BY available_at, trace_id LIMIT 1${lock}
+      `).get<{ trace_id: string; attempts: number }>(config.online_scoring_config_id, now, now);
+      if (row === undefined) return undefined;
+      const leaseToken = randomUUID();
+      await this.db.prepare(`
+        UPDATE online_scoring_tasks SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?
+        WHERE config_id = ? AND trace_id = ?
+      `).run(leaseToken, now + 60_000, config.online_scoring_config_id, row.trace_id);
+      return { config, traceId: row.trace_id, leaseToken, attempts: row.attempts + 1 };
+    })();
+  }
+
+  async finishOnlineScoringTask(task: OnlineScoringTask, assessment: Record<string, unknown>): Promise<void> {
+    await this.db.transaction(async () => {
+      const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      const row = await this.db.prepare(`
+        SELECT lease_token FROM online_scoring_tasks WHERE config_id = ? AND trace_id = ?${lock}
+      `).get<{ lease_token: string | null }>(task.config.online_scoring_config_id, task.traceId);
+      if (row?.lease_token !== task.leaseToken) return;
+      const id = createHash("sha256").update(`${task.config.online_scoring_config_id}:${task.traceId}`).digest("hex");
+      await this.createAssessment({ ...assessment, trace_id: task.traceId, assessment_id: `a-${id}` });
+      await this.db.prepare(`
+        UPDATE online_scoring_tasks SET state = 'complete', lease_token = NULL, lease_until = NULL, error_message = NULL
+        WHERE config_id = ? AND trace_id = ? AND lease_token = ?
+      `).run(task.config.online_scoring_config_id, task.traceId, task.leaseToken);
+    })();
+  }
+
+  async releaseOnlineScoringTask(task: OnlineScoringTask, message: string, interrupted = false): Promise<void> {
+    await this.db.prepare(`
+      UPDATE online_scoring_tasks SET state = ?, attempts = ?, available_at = ?, lease_token = NULL,
+        lease_until = NULL, error_message = ?
+      WHERE config_id = ? AND trace_id = ? AND lease_token = ?
+    `).run(task.attempts >= 3 && !interrupted ? "failed" : "pending",
+      interrupted ? task.attempts - 1 : task.attempts, Date.now() + (interrupted ? 0 : 1000 * 2 ** task.attempts),
+      message.slice(0, 1000), task.config.online_scoring_config_id, task.traceId, task.leaseToken);
   }
 
   async deleteScorer(experimentId: string, name: string, version?: number): Promise<void> {
@@ -6694,10 +7218,9 @@ export class MlflowStore {
   }
 
   async deleteRegisteredModel(name: string): Promise<void> {
-    await (this.getModelRow(name));
-    const version = await (this.db.prepare("SELECT version FROM model_versions WHERE name = ? LIMIT 1").get(name));
-    if (version !== undefined) throw new MlflowServiceError("NON_EMPTY_REGISTERED_MODEL", 400, "Registered models with versions cannot be deleted.");
-    await (this.db.prepare("DELETE FROM registered_models WHERE name = ?").run(name));
+    validateRegisteredModelName(name);
+    const result = await this.db.prepare("DELETE FROM registered_models WHERE name = ?").run(name);
+    if (result.changes === 0) throw missingResource("Registered model", name);
   }
 
   async setRegisteredModelTag(name: string, key: string, value: string): Promise<void> {
@@ -6713,8 +7236,7 @@ export class MlflowStore {
     assertMlflowName(key, "Registered model tag key");
     assertBatchStringLength(key, 250, "Registered model tag key");
     await (this.getModelRow(name));
-    const result = await (this.db.prepare("DELETE FROM registered_model_tags WHERE model_name = ? AND key = ?").run(name, key));
-    if (result.changes === 0) throw missingResource("Registered model tag", key);
+    await this.db.prepare("DELETE FROM registered_model_tags WHERE model_name = ? AND key = ?").run(name, key);
   }
 
   async createModelVersion(
@@ -6738,40 +7260,39 @@ export class MlflowStore {
     } else {
       resolvedSource = await this.resolveModelVersionSource(source, options.runId, options.modelId);
     }
-    const next = await (this.db.prepare("SELECT COALESCE(MAX(version), 0) + 1 AS version FROM model_versions WHERE name = ?")
-      .get(name)) as { version: number };
-    const now = Date.now();
-    const inserted = await (this.db.prepare(`
-      INSERT INTO model_versions (
-        name, version, creation_timestamp, last_updated_timestamp, last_stage_transition_timestamp,
-        description, source, run_id, status, current_stage, run_link, model_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'READY', 'None', ?, ?)
-    `).run(
-      name,
-      next.version,
-      now,
-      now,
-      now,
-      options.description ?? "",
-      resolvedSource.source,
-      resolvedSource.runId ?? null,
-      options.runLink ?? "",
-      resolvedSource.modelId ?? null,
-    ));
-    for (const tag of options.tags ?? []) await (this.setModelVersionTagById(Number(inserted.lastInsertRowid), tag.key, tag.value));
-    return await (this.toModelVersion(await (this.getVersionRow(name, String(next.version)))));
+    return await this.db.transaction(async () => {
+      const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      const model = await this.db.prepare(`SELECT name FROM registered_models WHERE name = ?${lock}`).get(name);
+      if (model === undefined) throw missingResource("Registered model", name);
+      const next = await this.db.prepare("SELECT COALESCE(MAX(version), 0) + 1 AS version FROM model_versions WHERE name = ?")
+        .get<{ version: number }>(name);
+      if (next === undefined) throw new Error("Unable to determine the next model version.");
+      const now = Date.now();
+      const inserted = await this.db.prepare(`
+        INSERT INTO model_versions (
+          name, version, creation_timestamp, last_updated_timestamp, last_stage_transition_timestamp,
+          description, source, storage_location, run_id, status, current_stage, run_link, model_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'READY', 'None', ?, ?)
+      `).run(
+        name, next.version, now, now, now, options.description ?? "", source, resolvedSource.source,
+        resolvedSource.runId ?? null, options.runLink ?? "", resolvedSource.modelId ?? null,
+      );
+      for (const tag of options.tags ?? []) await this.setModelVersionTagById(Number(inserted.lastInsertRowid), tag.key, tag.value);
+      await this.db.prepare("UPDATE registered_models SET last_updated_timestamp = ? WHERE name = ?").run(now, name);
+      return await this.toModelVersion(await this.getVersionRow(name, String(next.version)));
+    })();
   }
 
   private async resolveModelVersionSource(source: string, runId?: string, modelId?: string): Promise<ResolvedModelVersionSource> {
     const runSource = /^runs:\/([^/]+)(?:\/(.*))?$/.exec(source);
     if (runSource !== null) {
       const sourceRunId = decodeArtifactUriSegment(runSource[1]!);
-      if (modelId !== undefined || runId !== sourceRunId) {
+      if (modelId !== undefined || (runId !== undefined && runId !== sourceRunId)) {
         throw invalidParameter("The model version run_id must identify the run in its runs:/ source.");
       }
       if (runSource[2] !== undefined) normalizeArtifactPath(decodeArtifactUriPath(runSource[2]), true);
       await this.getRunRow(sourceRunId);
-      return { source, runId, ...(modelId === undefined ? {} : { modelId }) };
+      return { source, ...(runId === undefined ? {} : { runId }) };
     }
 
     if (source.startsWith("models:/")) {
@@ -6785,14 +7306,18 @@ export class MlflowStore {
       }
       const aliasReference = sourceSegments.length === 1 ? /^([^@]+)@([^@]+)$/.exec(sourceSegments[0]!) : null;
       if (sourceSegments.length === 1 && /^m-[a-f\d]{32}$/i.test(sourceSegments[0]!)) {
-        if (modelId !== sourceSegments[0]) {
+        if (modelId !== undefined && modelId !== sourceSegments[0]) {
           throw invalidParameter("The model_id request parameter must identify the logged model in its models:/ source.");
         }
         const model = await this.getLoggedModelRow(sourceSegments[0]!);
         if (runId !== undefined && runId !== model.source_run_id) {
           throw invalidParameter("The run_id request parameter must match the source logged model.");
         }
-        return { source, ...(runId === undefined ? {} : { runId }), modelId };
+        return {
+          source: model.artifact_uri,
+          ...(runId === undefined ? {} : { runId }),
+          ...(modelId === undefined ? {} : { modelId }),
+        };
       }
       const sourceName = aliasReference?.[1] ?? sourceSegments[0];
       const selector = aliasReference === null ? sourceSegments[1] : `@${aliasReference[2]}`;
@@ -6806,7 +7331,7 @@ export class MlflowStore {
           throw invalidParameter("Prompt versions cannot be used as model version sources.");
         }
         return {
-          source: `models:/${sourceVersion.name}/${sourceVersion.version}`,
+          source: await this.getModelVersionDownloadUri(sourceVersion.name, sourceVersion.version),
           ...(runId ?? sourceVersion.run_id) === undefined ? {} : { runId: runId ?? sourceVersion.run_id },
           ...(modelId ?? sourceVersion.model_id) === undefined ? {} : { modelId: modelId ?? sourceVersion.model_id },
         };
@@ -6848,7 +7373,7 @@ export class MlflowStore {
     if (selector.toLowerCase() === "latest") {
       await this.getModelRow(name);
       const row = await (this.db.prepare(`
-        SELECT * FROM model_versions WHERE name = ? AND status = 'READY' ORDER BY version DESC LIMIT 1
+        SELECT * FROM model_versions WHERE name = ? AND current_stage != 'Deleted_Internal' ORDER BY version DESC LIMIT 1
       `).get(name)) as VersionRow | undefined;
       if (row === undefined) throw missingResource("Model version", `${name}/latest`);
       return await this.toModelVersion(row);
@@ -6865,14 +7390,14 @@ export class MlflowStore {
 
   async searchModelVersions(options: SearchOptions = {}): Promise<{ model_versions: ModelVersion[]; next_page_token?: string }> {
     const filter = compileFilter("modelVersion", options.filter);
-    const defaultOrder = "v.last_stage_transition_timestamp DESC, v.name ASC, v.version DESC";
+    const defaultOrder = "v.last_updated_timestamp DESC, v.name ASC, v.version DESC";
     const order = compileOrderBy("modelVersion", options.orderBy, defaultOrder);
     const tieBreakers = options.orderBy === undefined || options.orderBy.length === 0 ? "" : `, ${defaultOrder}`;
     const scope = scopeHash({ domain: "modelVersion", filter: options.filter, order: options.orderBy });
     const offset = readOffset(options.pageToken, scope);
     const limit = pageLimit(options.maxResults, 1000, 200_000);
     const rows = await (this.db.prepare(`
-      SELECT v.* FROM model_versions v WHERE ${filter.sql}
+      SELECT v.* FROM model_versions v WHERE v.current_stage != 'Deleted_Internal' AND (${filter.sql})
       ORDER BY ${order.sql}${tieBreakers} LIMIT ? OFFSET ?
     `).all(...filter.parameters, ...order.parameters, limit + 1, offset)) as VersionRow[];
     const modelVersions = await Promise.all(rows.slice(0, limit).map(async (row) => await (this.toModelVersion(row))));
@@ -6885,17 +7410,18 @@ export class MlflowStore {
     await (this.getModelRow(name));
     let rows: VersionRow[];
     if (stages !== undefined && stages.length > 0) {
-      const placeholders = stages.map(() => "?").join(",");
+      const canonicalStages = stages.map(canonicalModelVersionStage);
+      const placeholders = canonicalStages.map(() => "?").join(",");
       rows = await (this.db.prepare(`
         SELECT v.* FROM model_versions v
-        JOIN (SELECT current_stage, MAX(version) AS version FROM model_versions WHERE name = ? AND status = 'READY' AND current_stage IN (${placeholders}) GROUP BY current_stage) latest
+        JOIN (SELECT current_stage, MAX(version) AS version FROM model_versions WHERE name = ? AND current_stage IN (${placeholders}) GROUP BY current_stage) latest
           ON v.name = ? AND v.current_stage = latest.current_stage AND v.version = latest.version
         ORDER BY v.current_stage
-      `).all(name, ...stages, name)) as VersionRow[];
+      `).all(name, ...canonicalStages, name)) as VersionRow[];
     } else {
       rows = await (this.db.prepare(`
         SELECT v.* FROM model_versions v
-        JOIN (SELECT current_stage, MAX(version) AS version FROM model_versions WHERE name = ? AND status = 'READY' GROUP BY current_stage) latest
+        JOIN (SELECT current_stage, MAX(version) AS version FROM model_versions WHERE name = ? AND current_stage != 'Deleted_Internal' GROUP BY current_stage) latest
           ON v.name = ? AND v.current_stage = latest.current_stage AND v.version = latest.version
         ORDER BY v.current_stage
       `).all(name, name)) as VersionRow[];
@@ -6913,24 +7439,41 @@ export class MlflowStore {
   }
 
   async transitionModelVersionStage(name: string, version: string, stage: string, archiveExistingVersions: boolean): Promise<ModelVersion> {
-    const row = await (this.getVersionRow(name, version));
-    if (row.status !== "READY") throw new MlflowServiceError("INVALID_STATE", 400, "Only ready model versions can change stage.");
-    const now = Date.now();
-    const transaction = this.db.transaction(async () => {
+    const canonicalStage = canonicalModelVersionStage(stage);
+    if (archiveExistingVersions && canonicalStage !== "Staging" && canonicalStage !== "Production") {
+      throw invalidParameter("Existing versions can only be archived when transitioning to Staging or Production.");
+    }
+    return await this.db.transaction(async () => {
+      const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      await this.db.prepare(`SELECT name FROM registered_models WHERE name = ?${lock}`).get(name);
+      const row = await this.getVersionRow(name, version);
+      const now = Date.now();
       if (archiveExistingVersions) {
         await (this.db.prepare("UPDATE model_versions SET current_stage = 'Archived', last_updated_timestamp = ?, last_stage_transition_timestamp = ? WHERE name = ? AND current_stage = ? AND version != ?")
-          .run(now, now, name, stage, version));
+          .run(now, now, name, canonicalStage, version));
       }
       await (this.db.prepare("UPDATE model_versions SET current_stage = ?, last_updated_timestamp = ?, last_stage_transition_timestamp = ? WHERE version_id = ?")
-        .run(stage, now, now, row.version_id));
-    });
-    await (transaction());
-    return await (this.getModelVersion(name, version));
+        .run(canonicalStage, now, now, row.version_id));
+      await this.db.prepare("UPDATE registered_models SET last_updated_timestamp = ? WHERE name = ?").run(now, name);
+      return await this.getModelVersion(name, version);
+    })();
   }
 
   async deleteModelVersion(name: string, version: string): Promise<void> {
-    const row = await (this.getVersionRow(name, version));
-    await (this.db.prepare("DELETE FROM model_versions WHERE version_id = ?").run(row.version_id));
+    await this.db.transaction(async () => {
+      const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      await this.db.prepare(`SELECT name FROM registered_models WHERE name = ?${lock}`).get(name);
+      const row = await this.getVersionRow(name, version);
+      const now = Date.now();
+      await this.db.prepare("DELETE FROM model_aliases WHERE model_name = ? AND version = ?").run(name, version);
+      await this.db.prepare(`
+        UPDATE model_versions SET current_stage = 'Deleted_Internal', last_updated_timestamp = ?,
+          description = '', source = 'REDACTED-SOURCE-PATH', storage_location = NULL, run_id = 'REDACTED-RUN-ID',
+          run_link = 'REDACTED-RUN-LINK', status_message = '', model_id = NULL
+        WHERE version_id = ?
+      `).run(now, row.version_id);
+      await this.db.prepare("UPDATE registered_models SET last_updated_timestamp = ? WHERE name = ?").run(now, name);
+    })();
   }
 
   async setModelVersionTag(name: string, version: string, key: string, value: string): Promise<void> {
@@ -6942,26 +7485,33 @@ export class MlflowStore {
     assertMlflowName(key, "Model version tag key");
     assertBatchStringLength(key, 250, "Model version tag key");
     const row = await (this.getVersionRow(name, version));
-    const result = await (this.db.prepare("DELETE FROM model_version_tags WHERE version_id = ? AND key = ?").run(row.version_id, key));
-    if (result.changes === 0) throw missingResource("Model version tag", key);
+    await this.db.prepare("DELETE FROM model_version_tags WHERE version_id = ? AND key = ?").run(row.version_id, key);
   }
 
   async setRegisteredModelAlias(name: string, alias: string, version: string): Promise<void> {
     validateRegisteredModelAlias(alias);
-    const modelVersion = await (this.getVersionRow(name, version));
-    if (modelVersion.status !== "READY") throw new MlflowServiceError("INVALID_STATE", 400, "Aliases can target only ready model versions.");
-    await (this.db.prepare(`
-      INSERT INTO model_aliases (model_name, alias, version) VALUES (?, ?, ?)
-      ON CONFLICT(model_name, alias) DO UPDATE SET version = excluded.version
-    `).run(name, alias, modelVersion.version));
+    await this.db.transaction(async () => {
+      const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
+      await this.db.prepare(`SELECT name FROM registered_models WHERE name = ?${lock}`).get(name);
+      const modelVersion = await this.getVersionRow(name, version);
+      await this.db.prepare(`
+        INSERT INTO model_aliases (model_name, alias, version) VALUES (?, ?, ?)
+        ON CONFLICT(model_name, alias) DO UPDATE SET version = excluded.version
+      `).run(name, alias, modelVersion.version);
+    })();
   }
 
   async getModelVersionByAlias(name: string, alias: string): Promise<ModelVersion> {
     validateRegisteredModelName(name);
     validateRegisteredModelAlias(alias, true);
+    if (alias.toLowerCase() === "latest") {
+      const versions = await this.getLatestModelVersions(name);
+      if (versions.length === 0) throw missingResource("Model version", `${name}/latest`);
+      return versions.reduce((latest, candidate) => BigInt(candidate.version) > BigInt(latest.version) ? candidate : latest);
+    }
     const row = await (this.db.prepare(`
       SELECT v.* FROM model_aliases a JOIN model_versions v ON v.name = a.model_name AND v.version = a.version
-      WHERE a.model_name = ? AND a.alias = ?
+      WHERE a.model_name = ? AND a.alias = ? AND v.current_stage != 'Deleted_Internal'
     `).get(name, alias)) as VersionRow | undefined;
     if (row === undefined) throw missingResource("Model alias", `${name}/${alias}`);
     return await (this.toModelVersion(row));
@@ -6970,18 +7520,19 @@ export class MlflowStore {
   async deleteRegisteredModelAlias(name: string, alias: string): Promise<void> {
     validateRegisteredModelAlias(alias, true);
     await (this.getModelRow(name));
-    const result = await (this.db.prepare("DELETE FROM model_aliases WHERE model_name = ? AND alias = ?").run(name, alias));
-    if (result.changes === 0) throw missingResource("Model alias", `${name}/${alias}`);
+    await this.db.prepare("DELETE FROM model_aliases WHERE model_name = ? AND alias = ?").run(name, alias);
   }
 
   async getModelVersionDownloadUri(name: string, version: string): Promise<string> {
-    return (await this.getVersionRow(name, version)).source;
+    const row = await this.getVersionRow(name, version);
+    return row.storage_location || row.source;
   }
 
   async openModelVersionArtifactStream(name: string, version: string, artifactPath: string): Promise<Readable> {
     const path = normalizeArtifactPath(artifactPath);
-    const modelVersion = await this.getModelVersion(name, version);
-    const source = modelVersion.source;
+    const row = await this.getVersionRow(name, version);
+    const modelVersion = await this.toModelVersion(row);
+    const source = /^models:\/m-[a-f\d]{32}$/i.test(row.source) ? row.source : row.storage_location || row.source;
     const runSource = /^runs:\/([^/]+)(?:\/(.*))?$/.exec(source);
     if (runSource !== null) {
       const runId = decodeArtifactUriSegment(runSource[1]!);
@@ -7028,6 +7579,8 @@ export class MlflowStore {
           normalizeArtifactPath([sourcePath, path].filter(Boolean).join("/")),
         );
       }
+      const loggedModelId = await this.findLoggedModelIdByArtifactUri(source);
+      if (loggedModelId !== undefined) return await this.openLoggedModelArtifactStream(loggedModelId, path);
       if (modelVersion.run_id !== undefined) {
         const run = await this.getRunRow(modelVersion.run_id);
         const sourcePath = localArtifactPathWithinRoot(source, run.artifact_uri);
@@ -7162,7 +7715,7 @@ export class MlflowStore {
         .all<{ alias: string; version: number | string }>(row.name),
       this.db.prepare(`
       SELECT v.* FROM model_versions v
-      JOIN (SELECT current_stage, MAX(version) AS version FROM model_versions WHERE name = ? AND status = 'READY' GROUP BY current_stage) latest
+      JOIN (SELECT current_stage, MAX(version) AS version FROM model_versions WHERE name = ? AND current_stage != 'Deleted_Internal' GROUP BY current_stage) latest
         ON v.name = ? AND v.current_stage = latest.current_stage AND v.version = latest.version
       ORDER BY v.current_stage
       `).all<VersionRow>(row.name, row.name),
@@ -7656,6 +8209,18 @@ export class MlflowStore {
       SELECT assessment_json FROM trace_assessments
       WHERE trace_id = ? ORDER BY create_time, assessment_id
     `).all(row.trace_id)) as Array<{ assessment_json: string }>;
+    const metadata = Object.fromEntries(metadataRows.map((entry) => [entry.key, entry.value]));
+    if (metadata["mlflow.trace.tokenUsage"] === undefined || metadata["mlflow.trace.cost"] === undefined) {
+      const spans = await this.getTraceUsageSpans(row.trace_id);
+      const usage = aggregateTraceUsage(spans);
+      const cost = aggregateTraceCost(spans);
+      if (metadata["mlflow.trace.tokenUsage"] === undefined && usage !== undefined) {
+        metadata["mlflow.trace.tokenUsage"] = formatAssessmentJson(usage, false)!;
+      }
+      if (metadata["mlflow.trace.cost"] === undefined && cost !== undefined) {
+        metadata["mlflow.trace.cost"] = formatAssessmentJson(cost, true)!;
+      }
+    }
     const info: TraceInfoV3 = {
       trace_id: row.trace_id,
       trace_location: {
@@ -7665,7 +8230,7 @@ export class MlflowStore {
       request_time: new Date(row.timestamp_ms).toISOString(),
       execution_duration: durationFromMilliseconds(row.execution_time_ms),
       state: row.status,
-      trace_metadata: Object.fromEntries(metadataRows.map((entry) => [entry.key, entry.value])),
+      trace_metadata: metadata,
       assessments: assessmentRows.map((entry) => JSON.parse(entry.assessment_json) as TraceAssessment),
       tags: Object.fromEntries(tagRows.map((entry) => [entry.key, entry.value])),
     };
@@ -7679,6 +8244,27 @@ export class MlflowStore {
       info.response = row.response_preview;
     }
     return info;
+  }
+
+  private async getTraceUsageSpans(traceId: string): Promise<TraceUsageSpan[]> {
+    const hashes = traceUsageAttributeKeys.map(spanAttributeKeyHash);
+    const rows = await this.db.prepare(`
+      SELECT s.span_id, s.parent_span_id, a.attribute_key, a.attribute_value
+      FROM trace_spans s LEFT JOIN trace_span_search_attributes a
+        ON a.trace_id = s.trace_id AND a.span_id = s.span_id
+        AND a.key_hash IN (${hashes.map(() => "?").join(", ")})
+      WHERE s.trace_id = ?
+    `).all<{ span_id: string; parent_span_id: string | null; attribute_key: string | null; attribute_value: string | null }>(...hashes, traceId);
+    const spans = new Map<string, { id: string; parentId?: string; attributes: Map<string, string> }>();
+    for (const row of rows) {
+      let span = spans.get(row.span_id);
+      if (span === undefined) {
+        span = { id: row.span_id, ...(row.parent_span_id === null ? {} : { parentId: row.parent_span_id }), attributes: new Map() };
+        spans.set(row.span_id, span);
+      }
+      if (row.attribute_key !== null && row.attribute_value !== null) span.attributes.set(row.attribute_key, row.attribute_value);
+    }
+    return [...spans.values()];
   }
 
   private async toLoggedModel(row: LoggedModelRow): Promise<LoggedModel> {
@@ -7715,10 +8301,12 @@ export class MlflowStore {
   }
 
   private async insertAssessmentRow(assessment: TraceAssessment): Promise<void> {
+    const searchValues = assessmentSearchValues(assessment);
     await (this.db.prepare(`
       INSERT INTO trace_assessments (
-        assessment_id, trace_id, assessment_name, create_time, last_update_time, valid, overrides, assessment_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        assessment_id, trace_id, assessment_name, create_time, last_update_time, valid, overrides, assessment_json,
+        search_type, search_value_json, search_numeric_value
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       assessment.assessment_id,
       assessment.trace_id,
@@ -7728,13 +8316,16 @@ export class MlflowStore {
       assessment.valid ? 1 : 0,
       assessment.overrides ?? null,
       JSON.stringify(assessment),
+      ...searchValues,
     ));
   }
 
   private async updateAssessmentRow(assessment: TraceAssessment): Promise<void> {
+    const searchValues = assessmentSearchValues(assessment);
     await (this.db.prepare(`
       UPDATE trace_assessments
-      SET assessment_name = ?, last_update_time = ?, valid = ?, overrides = ?, assessment_json = ?
+      SET assessment_name = ?, last_update_time = ?, valid = ?, overrides = ?, assessment_json = ?,
+          search_type = ?, search_value_json = ?, search_numeric_value = ?
       WHERE trace_id = ? AND assessment_id = ?
     `).run(
       assessment.assessment_name,
@@ -7742,6 +8333,7 @@ export class MlflowStore {
       assessment.valid ? 1 : 0,
       assessment.overrides ?? null,
       JSON.stringify(assessment),
+      ...searchValues,
       assessment.trace_id,
       assessment.assessment_id,
     ));
@@ -7811,7 +8403,7 @@ export class MlflowStore {
 
   private async getVersionRow(name: string, version: string): Promise<VersionRow> {
     validateRegisteredModelName(name);
-    const row = await (this.db.prepare("SELECT * FROM model_versions WHERE name = ? AND version = ?")
+    const row = await (this.db.prepare("SELECT * FROM model_versions WHERE name = ? AND version = ? AND current_stage != 'Deleted_Internal'")
       .get(name, version)) as VersionRow | undefined;
     if (row === undefined) throw missingResource("Model version", `${name}/${version}`);
     return row;
@@ -7916,7 +8508,7 @@ function summarizePersistedTrace(
   const start = BigInt(startNanos);
   const end = BigInt(endNanos);
   const summary: TraceSummary = {
-    name: attributes.get("mlflow.traceName") ?? root.span.name,
+    name: attributes.get("mlflow.traceTag.mlflow.traceName") ?? attributes.get("mlflow.traceName") ?? root.span.name,
     timestampMs: Number(start / 1_000_000n),
     executionTimeMs: Number((end > start ? end - start : 0n) / 1_000_000n),
     status: hasError ? "ERROR" : "OK",
@@ -7963,6 +8555,16 @@ function durationFromMilliseconds(value: number): string {
   const milliseconds = duration % 1000n;
   if (milliseconds === 0n) return seconds.toString() + "s";
   return seconds.toString() + "." + milliseconds.toString().padStart(3, "0").replace(/0+$/, "") + "s";
+}
+
+function metricStorageValues(metric: StoredMetric): [string, number, number, number, number, string | null, string | null, string | null] {
+  return [metric.key, metric.value, metric.is_nan ? 1 : 0, metric.timestamp, metric.step,
+    metric.model_id, metric.dataset_name, metric.dataset_digest];
+}
+
+function metricStorageIdentity(metric: StoredMetric): string {
+  return JSON.stringify([metric.key, metric.value, Boolean(metric.is_nan), metric.timestamp, metric.step,
+    metric.model_id ?? "", metric.dataset_name ?? "", metric.dataset_digest ?? ""]);
 }
 
 function toMetric(row: MetricRow): Metric {
@@ -9474,6 +10076,21 @@ async function ensureModelVersionStageTransitionColumn(database: MlflowDatabase)
   `).run();
 }
 
+async function ensureModelVersionStorageLocationColumn(database: MlflowDatabase): Promise<void> {
+  const columns = database.dialect === "sqlite"
+    ? await database.prepare("PRAGMA table_info(model_versions)").all() as Array<{ name: string }>
+    : await database.prepare(`
+        SELECT column_name AS name FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = ?
+      `).all("model_versions") as Array<{ name: string }>;
+  if (columns.some((column) => column.name === "storage_location")) return;
+  try {
+    await database.exec("ALTER TABLE model_versions ADD COLUMN storage_location TEXT");
+  } catch (error) {
+    if (!isDuplicateColumnError(error)) throw error;
+  }
+}
+
 async function ensureRegisteredModelDeploymentJobIdColumn(database: MlflowDatabase): Promise<void> {
   const existingColumns = database.dialect === "sqlite"
     ? await database.prepare("PRAGMA table_info(registered_models)").all() as Array<{ name: string }>
@@ -9542,6 +10159,36 @@ async function ensureRunMetadataColumns(database: MlflowDatabase): Promise<void>
     if (columns.has(name)) continue;
     try {
       await database.exec(`ALTER TABLE runs ADD COLUMN ${name} ${declaration}`);
+    } catch (error) {
+      if (!isDuplicateColumnError(error)) throw error;
+    }
+  }
+}
+
+async function ensureScorerInvocationRunColumn(database: MlflowDatabase): Promise<void> {
+  const columns = database.dialect === "sqlite"
+    ? await database.prepare("PRAGMA table_info(scorer_invocation_jobs)").all() as Array<{ name: string }>
+    : await database.prepare(
+      "SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?",
+    ).all("scorer_invocation_jobs") as Array<{ name: string }>;
+  if (columns.some((column) => column.name === "run_id")) return;
+  try {
+    await database.exec("ALTER TABLE scorer_invocation_jobs ADD COLUMN run_id VARCHAR(64)");
+  } catch (error) {
+    if (!isDuplicateColumnError(error)) throw error;
+  }
+}
+
+async function ensureIssueDetectionLeaseColumns(database: MlflowDatabase): Promise<void> {
+  const columns = database.dialect === "sqlite"
+    ? await database.prepare("PRAGMA table_info(issue_detection_runs)").all() as Array<{ name: string }>
+    : await database.prepare(
+      "SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?",
+    ).all("issue_detection_runs") as Array<{ name: string }>;
+  for (const [name, declaration] of [["owner_id", "VARCHAR(64)"], ["lease_until", "BIGINT"]] as const) {
+    if (columns.some((column) => column.name === name)) continue;
+    try {
+      await database.exec(`ALTER TABLE issue_detection_runs ADD COLUMN ${name} ${declaration}`);
     } catch (error) {
       if (!isDuplicateColumnError(error)) throw error;
     }
@@ -9627,6 +10274,38 @@ function scorerVersionFromRow(row: ScorerVersionRow): MlflowScorerVersion {
   };
 }
 
+function onlineScoringConfigFromRow(row: OnlineScoringConfigRow): MlflowOnlineScoringConfig {
+  return {
+    online_scoring_config_id: row.config_id,
+    scorer_id: row.scorer_id,
+    experiment_id: String(row.experiment_id),
+    sample_rate: row.sample_rate,
+    ...(row.filter_string === null ? {} : { filter_string: row.filter_string }),
+  };
+}
+
+function hasGatewayScorerModel(serialized: string): boolean {
+  let data: unknown;
+  try {
+    data = JSON.parse(serialized) as unknown;
+  } catch {
+    return false;
+  }
+  for (let depth = 0; depth < 10 && typeof data === "object" && data !== null; depth++) {
+    const record = data as Record<string, unknown>;
+    for (const key of ["instructions_judge_pydantic_data", "builtin_scorer_pydantic_data", "third_party_scorer_data"]) {
+      const judge = record[key];
+      if (typeof judge === "object" && judge !== null) {
+        const model = (judge as Record<string, unknown>).model;
+        return typeof model === "string" && /^gateway:\/[^/\s]+/.test(model);
+      }
+    }
+    const memory = record.memory_augmented_judge_data;
+    data = typeof memory === "object" && memory !== null ? (memory as Record<string, unknown>).base_judge : undefined;
+  }
+  return false;
+}
+
 function appendArtifactUri(root: string, path: string): string {
   const scheme = /^([A-Za-z][A-Za-z\d+.-]*:\/{1,3})/.exec(root)?.[1];
   if (scheme === undefined) return `${root.replace(/\/+$/, "")}/${path}`;
@@ -9635,12 +10314,17 @@ function appendArtifactUri(root: string, path: string): string {
 }
 
 function canonicalModelVersionStage(stage: string): string {
-  return ({
+  const stages: Record<string, string> = {
     none: "None",
     staging: "Staging",
     production: "Production",
     archived: "Archived",
-  } as Record<string, string>)[stage.toLowerCase()] ?? stage;
+  };
+  const key = stage.toLowerCase();
+  if (!Object.hasOwn(stages, key)) {
+    throw invalidParameter(`Invalid model version stage '${stage}'. Expected None, Staging, Production or Archived.`);
+  }
+  return stages[key]!;
 }
 
 function isUniqueConstraint(error: unknown): boolean {
@@ -9709,7 +10393,6 @@ function serializeCorrelationNumber(value: number): number | "NaN" {
 interface TraceMetricEntityFilter {
   scope: "span" | "assessment";
   key: string;
-  operator: "=" | "!=" | "LIKE" | "ILIKE" | "RLIKE";
   value: string;
 }
 
@@ -9720,32 +10403,34 @@ function partitionTraceMetricFilters(
   const traceFilters: string[] = [];
   const entityFilters: TraceMetricEntityFilter[] = [];
   for (const expression of filters) {
-    const match = /^(span|assessment)\./i.exec(expression.trim());
-    if (match === null) {
+    const match = /^(trace|span|assessment)\.([a-z_]+)(?:\.([A-Za-z_][A-Za-z0-9_.-]*|`(?:[^`]|``)+`))?\s*=\s*(?:'((?:[^']|'')*)'|"((?:[^"]|"")*)")$/i.exec(expression.trim());
+    if (match === null) throw invalidParameter(`Invalid trace metric filter '${expression}'.`);
+    const scope = match[1]!.toLowerCase();
+    const key = match[2]!.toLowerCase();
+    const subkey = match[3];
+    if (scope === "trace") {
+      if ((key === "status" && subkey !== undefined) ||
+        (!["tag", "metadata"].includes(key) && key !== "status") ||
+        (["tag", "metadata"].includes(key) && subkey === undefined)) {
+        throw invalidParameter(`Invalid trace metric filter field '${expression}'.`);
+      }
       traceFilters.push(expression);
       continue;
     }
-    const scope = match[1]!.toLowerCase() as TraceMetricEntityFilter["scope"];
     if (scope === "span" && viewType !== "SPANS") {
       throw invalidParameter(`Filtering by span is supported only for the SPANS view, not ${viewType}.`);
     }
     if (scope === "assessment" && viewType !== "ASSESSMENTS") {
       throw invalidParameter(`Filtering by assessment is supported only for the ASSESSMENTS view, not ${viewType}.`);
     }
-    const filterMatch = /^(span|assessment)\.([A-Za-z_][A-Za-z0-9_.-]*)\s*(=|!=|LIKE|ILIKE|RLIKE)\s*(?:'((?:[^']|'')*)'|"((?:[^"]|"")*)")$/i.exec(expression.trim());
-    if (filterMatch === null) {
-      throw invalidParameter(`Invalid ${scope} metric filter '${expression}'.`);
-    }
-    const key = filterMatch[2]!.toLowerCase();
     const supportedKeys = scope === "span" ? ["name", "status", "type"] : ["name", "type"];
-    if (!supportedKeys.includes(key)) {
+    if (!supportedKeys.includes(key) || subkey !== undefined) {
       throw invalidParameter(`Unknown ${scope} metric filter field '${key}'.`);
     }
     entityFilters.push({
-      scope,
+      scope: scope as TraceMetricEntityFilter["scope"],
       key,
-      operator: filterMatch[3]!.toUpperCase() as TraceMetricEntityFilter["operator"],
-      value: (filterMatch[4] ?? filterMatch[5]!).replaceAll(filterMatch[4] === undefined ? '""' : "''", filterMatch[4] === undefined ? '"' : "'"),
+      value: (match[4] ?? match[5]!).replaceAll(match[4] === undefined ? '""' : "''", match[4] === undefined ? '"' : "'"),
     });
   }
   return { traceFilters, entityFilters };
@@ -9754,7 +10439,7 @@ function partitionTraceMetricFilters(
 function normalizeTraceMetricTraceFilter(expression: string): string {
   return expression
     .replace(/^\s*trace\.metadata\./i, "metadata.")
-    .replace(/^\s*trace\.tag\.mlflow\.traceName\s*/i, "trace.name ")
+    .replace(/^\s*trace\.tag\.(?:mlflow\.traceName|`mlflow\.traceName`)(?=\s*=)/, "trace.name ")
     .replace(/^\s*trace\.tag\./i, "tag.");
 }
 
@@ -9762,30 +10447,7 @@ function matchesTraceMetricEntityFilter(
   filter: TraceMetricEntityFilter,
   entity: Record<string, string>,
 ): boolean {
-  const key = filter.scope === "span"
-    ? ({ name: "name", type: "type", status: "status", model_name: "model_name", model_provider: "model_provider" } as Record<string, string>)[filter.key]
-    : ({ name: "name", type: "type" } as Record<string, string>)[filter.key];
-  if (key === undefined) throw invalidParameter(`Unknown ${filter.scope} metric filter field '${filter.key}'.`);
-  const actual = entity[key];
-  if (actual === undefined) return false;
-  switch (filter.operator) {
-    case "=": return actual === filter.value;
-    case "!=": return actual !== filter.value;
-    case "LIKE": return sqlLike(actual, filter.value, false);
-    case "ILIKE": return sqlLike(actual, filter.value, true);
-    case "RLIKE": {
-      try {
-        return new RegExp(filter.value).test(actual);
-      } catch {
-        throw invalidParameter(`Invalid regular expression in metric filter '${filter.value}'.`);
-      }
-    }
-  }
-}
-
-function sqlLike(value: string, pattern: string, insensitive: boolean): boolean {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("%", ".*").replaceAll("_", ".");
-  return new RegExp(`^${escaped}$`, insensitive ? "i" : "").test(value);
+  return entity[filter.key] === filter.value;
 }
 
 function traceMetricDimensions(row: TraceRow, metadata: Map<string, string>): Record<string, string | undefined> {
@@ -9805,61 +10467,17 @@ function traceTokenMetricValue(
   metadata: Map<string, string>,
   spans: TraceMetricSpanRow[],
 ): number | undefined {
-  const keyByMetric: Record<string, string[]> = {
-    input_tokens: ["input_tokens", "inputTokens", "prompt_tokens", "promptTokens"],
-    output_tokens: ["output_tokens", "outputTokens", "completion_tokens", "completionTokens"],
-    total_tokens: ["total_tokens", "totalTokens"],
-    cache_read_input_tokens: ["cache_read_input_tokens", "cacheReadInputTokens", "cached_input_tokens"],
-    cache_creation_input_tokens: ["cache_creation_input_tokens", "cacheCreationInputTokens"],
-  };
-  const tokenUsage = parseJsonRecord(metadata.get("mlflow.trace.tokenUsage"));
-  const direct = firstNumber(tokenUsage, keyByMetric[metricName] ?? []);
-  if (direct !== undefined) return direct;
-  const spanValues = spans.map((row) => {
-    const attributes = getSpanAttributeMap(JSON.parse(row.span_json) as OtlpSpan);
-    const usage = parseJsonRecord(attributes.get("mlflow.chat.tokenUsage") ?? attributes.get("mlflow.trace.tokenUsage"));
-    return { attributes, usage };
-  });
-  const sumMetric = (name: string): number | undefined => {
-    let total = 0;
-    let hasValue = false;
-    for (const span of spanValues) {
-      const value = spanTokenMetricValue(name, span.attributes, span.usage, keyByMetric);
-      if (value === undefined) continue;
-      total += value;
-      hasValue = true;
-    }
-    return hasValue ? total : undefined;
-  };
-  if (metricName === "input_tokens" || metricName === "output_tokens" ||
-    metricName === "cache_read_input_tokens" || metricName === "cache_creation_input_tokens") {
-    return sumMetric(metricName);
-  }
-  if (metricName === "total_tokens") {
-    return sumMetric("total_tokens");
-  }
-  return undefined;
+  const direct = parseUsage(metadata.get("mlflow.trace.tokenUsage"));
+  const usage = direct ?? aggregateTraceUsage(spans.map((row) => traceUsageSpan(JSON.parse(row.span_json) as OtlpSpan)));
+  return usage?.[metricName as keyof NonNullable<typeof usage>];
 }
 
-function spanTokenMetricValue(
-  metricName: string,
-  attributes: Map<string, string>,
-  usage: Record<string, unknown>,
-  structuredKeys: Record<string, string[]>,
-): number | undefined {
-  const standardKeys: Record<string, string[]> = {
-    input_tokens: ["gen_ai.usage.input_tokens"],
-    output_tokens: ["gen_ai.usage.output_tokens"],
-    total_tokens: ["gen_ai.usage.total_tokens"],
-    cache_read_input_tokens: ["gen_ai.usage.cache_read_input_tokens", "gen_ai.usage.cache_read.input_tokens"],
-    cache_creation_input_tokens: ["gen_ai.usage.cache_creation_input_tokens", "gen_ai.usage.cache_creation.input_tokens"],
+function traceUsageSpan(span: OtlpSpan): TraceUsageSpan {
+  return {
+    id: span.spanId,
+    ...(span.parentSpanId === undefined ? {} : { parentId: span.parentSpanId }),
+    attributes: getSpanAttributeMap(span),
   };
-  const direct = firstAttributeNumber(attributes, standardKeys[metricName] ?? []) ??
-    firstNumber(usage, structuredKeys[metricName] ?? []);
-  if (direct !== undefined || metricName !== "total_tokens") return direct;
-  const input = spanTokenMetricValue("input_tokens", attributes, usage, structuredKeys);
-  const output = spanTokenMetricValue("output_tokens", attributes, usage, structuredKeys);
-  return input === undefined && output === undefined ? undefined : (input ?? 0) + (output ?? 0);
 }
 
 function spanMetricValue(
@@ -9872,41 +10490,69 @@ function spanMetricValue(
     const duration = BigInt(span.end_time_unix_nano) - BigInt(span.start_time_unix_nano);
     return Number(duration / 1_000_000n);
   }
-  const costs = parseJsonRecord(attributes.get("mlflow.llm.cost") ?? attributes.get("mlflow.trace.cost"));
+  const costs = parseJsonRecord(attributes.get("mlflow.llm.cost"));
   const property = ({ input_cost: "input_cost", output_cost: "output_cost", total_cost: "total_cost" } as Record<string, string>)[metricName];
-  if (property === undefined) return undefined;
-  return firstNumber(costs, [property, property.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase())]) ??
-    firstAttributeNumber(attributes, [`mlflow.llm.cost.${property}`, `mlflow.llm.${property.replaceAll("_", "")}`]);
-}
-
-function traceAssessmentType(assessment: Record<string, unknown>): string {
-  if (assessment.feedback !== undefined) return "FEEDBACK";
-  if (assessment.expectation !== undefined) return "EXPECTATION";
-  return "ISSUE";
+  return property === undefined ? undefined : firstNumber(costs, [property]);
 }
 
 function traceAssessmentValue(assessment: Record<string, unknown>): unknown {
-  const feedback = assessment.feedback;
-  if (typeof feedback !== "object" || feedback === null || Array.isArray(feedback)) return undefined;
-  const value = (feedback as Record<string, unknown>).value;
+  const value = assessment.feedback ?? assessment.expectation;
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    return (value as Record<string, unknown>).value ?? null;
+  }
+  return assessment.issue;
+}
+
+function traceAssessmentAggregate(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" || typeof value === "boolean" || Array.isArray(value)) return value;
-  return undefined;
-}
-
-function traceMetricDimensionValue(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (Array.isArray(value)) return JSON.stringify(value);
-  return undefined;
-}
-
-function firstAttribute(attributes: Map<string, string>, keys: string[]): string | undefined {
-  for (const key of keys) {
-    const value = attributes.get(key);
-    if (value !== undefined) return value;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "yes") return 1;
+    if (normalized === "no") return 0;
   }
   return undefined;
+}
+
+function traceMetricDimensionValue(value: unknown, feedback: boolean): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "number" && Number.isInteger(value)) return String(value) + ".0";
+  return formatAssessmentJson(value, feedback);
+}
+
+function formatAssessmentJson(value: unknown, floatNumbers: boolean): string | undefined {
+  if (typeof value === "number" && floatNumbers && Number.isInteger(value)) return String(value) + ".0";
+  if (Array.isArray(value)) return "[" + value.map((item) => formatAssessmentJson(item, floatNumbers) ?? "null").join(", ") + "]";
+  if (typeof value === "object" && value !== null) {
+    return "{" + Object.entries(value).map(([key, item]) =>
+      (formatAssessmentJson(key, false) ?? '""') + ": " + (formatAssessmentJson(item, floatNumbers) ?? "null")
+    ).join(", ") + "}";
+  }
+  return JSON.stringify(value)?.replace(/[\u007f-\uffff]/g, (character) =>
+    "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0")
+  );
+}
+
+function firstAttribute(attributes: Map<string, string>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = telemetryString(attributes.get(key));
+    if (value !== undefined && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+function traceModelName(attributes: Map<string, string>): string | undefined {
+  const named = firstAttribute(attributes, ["mlflow.llm.model", "llm.response.model_name", "llm.model_name", "llm.request.model_name", "gen_ai.response.model", "gen_ai.request.model"]);
+  if (named !== undefined) return named;
+  for (const key of ["mlflow.spanInputs", "mlflow.spanOutputs"]) {
+    const model = parseJsonRecord(attributes.get(key)).model;
+    if (typeof model === "string" && model.length > 0) return model;
+  }
+  return undefined;
+}
+
+function traceModelProvider(attributes: Map<string, string>): string | undefined {
+  return firstAttribute(attributes, ["mlflow.llm.provider", "llm.provider", "gen_ai.provider.name", "gen_ai.system"]);
 }
 
 function firstNumber(record: Record<string, unknown>, keys: string[]): number | undefined {
@@ -9916,20 +10562,6 @@ function firstNumber(record: Record<string, unknown>, keys: string[]): number | 
     if (typeof value === "string" && value.trim().length > 0 && Number.isFinite(Number(value))) return Number(value);
   }
   return undefined;
-}
-
-function firstAttributeNumber(attributes: Map<string, string>, keys: string[]): number | undefined {
-  for (const key of keys) {
-    const value = attributeNumber(attributes.get(key));
-    if (value !== undefined) return value;
-  }
-  return undefined;
-}
-
-function attributeNumber(value: string | undefined): number | undefined {
-  if (value === undefined || value.trim().length === 0) return undefined;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function parseJsonRecord(value: string | undefined): Record<string, unknown> {
@@ -10159,6 +10791,21 @@ function decodeArtifactUriSegment(value: string): string {
 
 function decodeArtifactUriPath(value: string): string {
   return value.split("/").map(decodeArtifactUriSegment).join("/");
+}
+
+async function writeArtifactStream(
+  store: MlflowArtifactStore,
+  rootKey: string,
+  artifactPath: string,
+  source: Readable,
+): Promise<void> {
+  if (store.writeStream !== undefined) {
+    await store.writeStream(rootKey, artifactPath, source);
+    return;
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of source) chunks.push(Buffer.from(chunk));
+  await store.write(rootKey, artifactPath, Buffer.concat(chunks));
 }
 
 function closeArtifactRepositoryAfterStream(repository: MlflowArtifactStore, stream: Readable): void {

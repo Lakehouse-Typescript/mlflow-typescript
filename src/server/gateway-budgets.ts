@@ -11,6 +11,7 @@ import type {
   UpdateMlflowGatewayBudgetPolicyOptions,
 } from "../types.js";
 import type { MlflowDatabase } from "./database.js";
+import type { TraceCost } from "./model-pricing.js";
 import { invalidParameter, missingResource, MlflowServiceError } from "./service-error.js";
 
 interface BudgetPolicyRow {
@@ -389,18 +390,26 @@ export function hasCompleteTokenPricing(model: MlflowGatewayModelDefinition): bo
 }
 
 export function estimateGatewayCost(model: MlflowGatewayModelDefinition, usage: MlflowGatewayUsage): number | undefined {
+  return gatewayCostBreakdown(model, usage)?.total_cost;
+}
+
+export function gatewayCostBreakdown(model: MlflowGatewayModelDefinition, usage: MlflowGatewayUsage): TraceCost | undefined {
   if (!hasCompleteTokenPricing(model) || usage.inputTokens === undefined || usage.outputTokens === undefined) return undefined;
+  if ([usage.inputTokens, usage.outputTokens, usage.cacheReadInputTokens ?? 0, usage.cacheCreationInputTokens ?? 0]
+    .some((tokens) => !Number.isFinite(tokens) || tokens < 0)) return undefined;
   const cacheRead = usage.cacheReadInputTokens ?? 0;
   const cacheCreation = usage.cacheCreationInputTokens ?? 0;
   const provider = model.provider.toLowerCase();
   const inputIsNonCached = provider.includes("anthropic") || provider.includes("claude");
-  const uncachedInput = Math.max(0, usage.inputTokens - (inputIsNonCached ? 0 : cacheRead));
+  const uncachedInput = Math.max(0, usage.inputTokens - (inputIsNonCached ? 0 : cacheRead + cacheCreation));
   const cacheReadRate = model.cache_read_input_token_cost ?? model.input_cost_per_token!;
   const cacheCreationRate = model.cache_creation_input_token_cost ?? model.input_cost_per_token!;
-  return uncachedInput * model.input_cost_per_token!
+  const inputCost = uncachedInput * model.input_cost_per_token!
     + cacheRead * cacheReadRate
-    + cacheCreation * cacheCreationRate
-    + usage.outputTokens * model.output_cost_per_token!;
+    + cacheCreation * cacheCreationRate;
+  const outputCost = usage.outputTokens * model.output_cost_per_token!;
+  const totalCost = inputCost + outputCost;
+  return Number.isFinite(totalCost) ? { input_cost: inputCost, output_cost: outputCost, total_cost: totalCost } : undefined;
 }
 
 export function budgetWindowBounds(duration: MlflowGatewayBudgetDuration, timestamp: number): { start: number; end: number } {

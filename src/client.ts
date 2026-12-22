@@ -24,12 +24,14 @@ import { formatMlflowAzureArtifactUri, MlflowAzureArtifactRepository, parseMlflo
 import { evaluateMlflow, evaluateMlflowTraces } from "./evaluation.js";
 import { MlflowError } from "./errors.js";
 import { MlflowTransport } from "./http.js";
-import { serializeMlflowJson } from "./mlflow-json.js";
+import { parseMlflowJson, serializeMlflowJson } from "./mlflow-json.js";
+import { parseMlflowTraceData } from "./otlp.js";
 import { patchMlflowModelFile, prepareMlflowInputExample, serializeMlflowSignature } from "./model-metadata.js";
 import { MlflowPromptVersion } from "./prompt.js";
 import { tracedAnthropic, type AnthropicTracingOptions } from "./anthropic.js";
 import { tracedOpenAI, type OpenAITracingOptions } from "./openai.js";
 import { traceMlflow } from "./tracing.js";
+import { decodeTraceFromRest, decodeTraceInfoFromRest } from "./trace-wire.js";
 import { parseSkillUri, pullSkillContent } from "./skill-pull.js";
 import { appendMlflowUriPath } from "./artifact-uri.js";
 import { parseDocument } from "yaml";
@@ -165,6 +167,16 @@ import type {
   MlflowGatewayEndpointBinding,
   MlflowGatewayModelConfig,
   MlflowGatewayModelDefinition,
+  MlflowGatewayModelInfo,
+  MlflowGatewayProviderConfigResponse,
+  MlflowGatewaySecretsConfig,
+  MlflowJob,
+  InvokeMlflowScorerOptions,
+  MlflowScorerInvocationJob,
+  InvokeMlflowGenaiEvaluationOptions,
+  MlflowGenaiEvaluationJob,
+  InvokeMlflowIssueDetectionOptions,
+  MlflowIssueDetectionJob,
   MlflowGatewaySecret,
   ListMlflowGatewayEndpointBindingsOptions,
   MlflowTraceContext,
@@ -172,6 +184,7 @@ import type {
   StartTraceV2Options,
   StartTraceV3Options,
   MlflowScorerVersion,
+  MlflowOnlineScoringConfig,
   ModelOutput,
   NewTraceAssessment,
   ModelVersion,
@@ -984,6 +997,26 @@ export class MlflowClient {
     return response.issue_detection_run;
   }
 
+  async invokeIssueDetection(options: InvokeMlflowIssueDetectionOptions): Promise<MlflowIssueDetectionJob> {
+    return this.post("ajax-api/3.0/mlflow/issues/invoke", {
+      experiment_id: options.experimentId,
+      trace_ids: options.traceIds,
+      categories: options.categories,
+      provider: options.provider,
+      instructions: options.instructions,
+      model: options.model,
+      secret_id: options.secretId,
+      endpoint_name: options.endpointName,
+    });
+  }
+
+  async syncIssueDetectionScheduleState(experimentId: string): Promise<number | null> {
+    const response = await this.post<{ next_fire_time_ms: number | null }>("ajax-api/3.0/mlflow/issues/schedule/state", {
+      experiment_id: experimentId,
+    });
+    return response.next_fire_time_ms;
+  }
+
   async getIssueDetectionRun(runId: string): Promise<MlflowIssueDetectionRun> {
     const response = await this.get<IssueDetectionRunResponse>(
       `api/3.0/mlflow/issues/detection-runs/${encodeURIComponent(runId)}`,
@@ -1185,7 +1218,7 @@ export class MlflowClient {
       experiment_id: experimentId,
       run_name: options.runName,
       user_id: options.userId,
-      start_time: options.startTime,
+      start_time: options.startTime ?? Date.now(),
       tags: options.tags,
     });
     return response.run;
@@ -1230,25 +1263,29 @@ export class MlflowClient {
     return getActiveRunId();
   }
 
-  async startRun(options: StartRunOptions = {}): Promise<Run> {
+  startRun(options: StartRunOptions = {}): Promise<Run> {
     const parentRunId = getActiveRunId();
     const context = enterActiveRunContext();
-    try {
-      const { experimentId, ...runOptions } = options;
-      const { run, resumed } = await this.createOrResumeRun(experimentId, runOptions, parentRunId);
-      setActiveRunContextId(context, run.info.run_id);
-      const monitor = await startSystemMetricsMonitor({
-        ...(options.logSystemMetrics === undefined ? {} : { enabled: options.logSystemMetrics }),
-        resumed,
-        metricHistory: run.data.metrics,
-        logMetrics: (metrics) => this.logBatch(run.info.run_id, { metrics }),
-      });
-      if (monitor !== undefined) this.activeRunMonitors.set(context, monitor);
-      return run;
-    } catch (error) {
-      endActiveRunContext(context);
-      throw error;
-    }
+    const pending = (async (): Promise<Run> => {
+      try {
+        const { experimentId, ...runOptions } = options;
+        const { run, resumed } = await this.createOrResumeRun(experimentId, runOptions, parentRunId);
+        setActiveRunContextId(context, run.info.run_id);
+        const monitor = await startSystemMetricsMonitor({
+          ...(options.logSystemMetrics === undefined ? {} : { enabled: options.logSystemMetrics }),
+          resumed,
+          metricHistory: run.data.metrics,
+          logMetrics: (metrics) => this.logBatch(run.info.run_id, { metrics }),
+        });
+        if (monitor !== undefined) this.activeRunMonitors.set(context, monitor);
+        return run;
+      } catch (error) {
+        endActiveRunContext(context);
+        throw error;
+      }
+    })();
+    context.pendingRun = pending;
+    return pending;
   }
 
   async endRun(status: EndRunStatus = "FINISHED"): Promise<void> {
@@ -1298,13 +1335,10 @@ export class MlflowClient {
       order_by: options.orderBy,
       page_token: options.pageToken,
     });
+    const infos = (response.traces ?? []).map(decodeTraceInfoFromRest);
     const traces = options.includeSpans === false
-      ? response.traces.map((trace_info) => ({ trace_info, spans: [] }))
-      : response.traces.length === 0
-        ? []
-        : (await this.get<BatchTracesResponse>("api/3.0/mlflow/traces/batchGet", {
-          trace_ids: response.traces.map((trace) => trace.trace_id),
-        })).traces;
+      ? infos.map((trace_info) => ({ trace_info, spans: [] }))
+      : await this.getTracesForInfos(infos);
     return page(traces, response.next_page_token);
   }
 
@@ -1361,7 +1395,7 @@ export class MlflowClient {
     if (options.requestPreview !== undefined) traceInfo.request_preview = options.requestPreview;
     if (options.responsePreview !== undefined) traceInfo.response_preview = options.responsePreview;
     const response = await this.post<TraceResponse>("api/3.0/mlflow/traces", { trace: { trace_info: traceInfo } });
-    return response.trace;
+    return decodeTraceFromRest(response.trace);
   }
 
   async linkTracesToRun(traceIds: readonly string[], runId: string): Promise<void> {
@@ -1383,7 +1417,7 @@ export class MlflowClient {
       "api/3.0/mlflow/traces/" + encodeURIComponent(traceId),
       {},
     );
-    return response.trace.trace_info;
+    return decodeTraceInfoFromRest(response.trace.trace_info);
   }
 
   async batchGetTraceInfos(traceIds: readonly string[], options: { experimentIds?: string[] } = {}): Promise<TraceInfoV3[]> {
@@ -1392,16 +1426,13 @@ export class MlflowClient {
       trace_ids: traceIds,
       experiment_ids: options.experimentIds,
     });
-    return response.trace_infos;
+    return (response.trace_infos ?? []).map(decodeTraceInfoFromRest);
   }
 
   async batchGetTraces(traceIds: readonly string[], options: { experimentIds?: string[] } = {}): Promise<MlflowTrace[]> {
     if (traceIds.length === 0 || options.experimentIds?.length === 0) return [];
-    const response = await this.get<{ traces: MlflowTrace[] }>("api/3.0/mlflow/traces/batchGet", {
-      trace_ids: traceIds,
-      experiment_ids: options.experimentIds,
-    });
-    return response.traces;
+    const infos = await this.batchGetTraceInfos(traceIds, options);
+    return await this.getTracesForInfos(infos);
   }
 
   async calculateTraceFilterCorrelation(
@@ -1436,11 +1467,57 @@ export class MlflowClient {
   }
 
   async getTrace(traceId: string, options: { allowPartial?: boolean } = {}): Promise<MlflowTrace> {
+    const info = await this.getTraceInfo(traceId);
+    if (isArtifactBackedTrace(info)) return await this.readArtifactBackedTrace(info, options.allowPartial === true);
     const response = await this.get<TraceResponse>("api/3.0/mlflow/traces/get", {
       trace_id: traceId,
       allow_partial: options.allowPartial,
     });
-    return response.trace;
+    return decodeTraceFromRest(response.trace);
+  }
+
+  private async getTracesForInfos(infos: TraceInfoV3[]): Promise<MlflowTrace[]> {
+    const stored = infos.filter((info) => !isArtifactBackedTrace(info));
+    const byId = new Map<string, MlflowTrace>();
+    for (let index = 0; index < stored.length; index += 10) {
+      const response = await this.get<BatchTracesResponse>("api/3.0/mlflow/traces/batchGet", {
+        trace_ids: stored.slice(index, index + 10).map((info) => info.trace_id),
+      });
+      for (const trace of response.traces ?? []) byId.set(trace.trace_info.trace_id, decodeTraceFromRest(trace));
+    }
+    for (const info of infos.filter(isArtifactBackedTrace)) {
+      try {
+        byId.set(info.trace_id, await this.readArtifactBackedTrace(info, false));
+      } catch (error) {
+        if (!isMissingTraceArtifact(error)) throw error;
+      }
+    }
+    return infos.flatMap((info) => {
+      const trace = byId.get(info.trace_id);
+      return trace === undefined ? [] : [trace];
+    });
+  }
+
+  private async readArtifactBackedTrace(info: TraceInfoV3, allowPartial: boolean): Promise<MlflowTrace> {
+    const location = info.tags["mlflow.artifactLocation"];
+    if (location === undefined) throw new MlflowError(`Trace '${info.trace_id}' has no artifact location.`);
+    try {
+      let contents: string;
+      if (isDirectCloudArtifactUri(location)) {
+        contents = await withDirectArtifactRepository(location, async (repository) =>
+          new TextDecoder().decode(await repository.read("traces.json")));
+      } else if (location.startsWith("file:") || isAbsolute(location) || !/^[a-z][a-z\d+.-]*:/i.test(location)) {
+        const directory = location.startsWith("file:") ? fileURLToPath(location) : location;
+        contents = await readFile(join(directory, "traces.json"), "utf8");
+      } else {
+        const route = this.artifactRouteFromUri(location, `Trace ${info.trace_id}`, "traces.json");
+        contents = await (await this.http.requestRaw(route, { method: "GET" })).text();
+      }
+      return { trace_info: info, spans: parseMlflowTraceData(parseMlflowJson(contents), info.trace_id) };
+    } catch (error) {
+      if (allowPartial && info.state === "IN_PROGRESS" && isMissingTraceArtifact(error)) return { trace_info: info, spans: [] };
+      throw error;
+    }
   }
 
   async createAssessment(assessment: NewTraceAssessment): Promise<TraceAssessment> {
@@ -1630,8 +1707,11 @@ export class MlflowClient {
       : metric);
     const params = data.params ?? [];
     const tags = data.tags ?? [];
-    validateLogBatch(runId, metrics, params, tags);
-    await this.post("api/2.0/mlflow/runs/log-batch", { run_id: runId, metrics, params, tags });
+    validateLogBatch(metrics, params, tags);
+    const batches = splitLogBatches(runId, metrics, params, tags);
+    for (const batch of batches) {
+      await this.post("api/2.0/mlflow/runs/log-batch", { run_id: runId, ...batch });
+    }
   }
 
   async recordLoggedModel(runId: string, model: MlflowLoggedModelMetadata): Promise<void> {
@@ -1715,14 +1795,15 @@ export class MlflowClient {
   async getMetricHistoryBulkInterval(
     runIds: readonly string[],
     metricKey: string,
-    options: MetricHistoryBulkIntervalOptions,
+    options: MetricHistoryBulkIntervalOptions = {},
   ): Promise<MetricWithRunId[]> {
     if (runIds.length === 0 || runIds.some((runId) => runId.trim().length === 0)) {
       throw new TypeError("runIds must contain at least one non-empty run ID.");
     }
+    if (runIds.length > 100) throw new RangeError("runIds may contain at most 100 run IDs.");
     if (metricKey.trim().length === 0) throw new TypeError("metricKey must not be empty.");
-    if (!Number.isSafeInteger(options.maxResults) || options.maxResults < 1) {
-      throw new RangeError("maxResults must be a positive safe integer.");
+    if (options.maxResults !== undefined && (!Number.isSafeInteger(options.maxResults) || options.maxResults < 1 || options.maxResults > 2500)) {
+      throw new RangeError("maxResults must be between 1 and 2500.");
     }
     if ((options.startStep === undefined) !== (options.endStep === undefined)) {
       throw new TypeError("startStep and endStep must be provided together.");
@@ -2072,6 +2153,35 @@ export class MlflowClient {
     });
     this.invalidatePromptCache(name);
     return new MlflowPromptVersion(response.prompt_version);
+  }
+
+  async getJob(jobId: string): Promise<MlflowJob> {
+    return this.get(`ajax-api/3.0/mlflow/jobs/${encodeURIComponent(jobId)}`, {});
+  }
+
+  async cancelJob(jobId: string): Promise<MlflowJob> {
+    return this.patch(`ajax-api/3.0/mlflow/jobs/cancel/${encodeURIComponent(jobId)}`, {});
+  }
+
+  async invokeScorer(options: InvokeMlflowScorerOptions): Promise<MlflowScorerInvocationJob[]> {
+    const response = await this.post<{ jobs: MlflowScorerInvocationJob[] }>("ajax-api/3.0/mlflow/scorer/invoke", {
+      experiment_id: options.experimentId,
+      serialized_scorer: options.serializedScorer,
+      trace_ids: options.traceIds,
+      scorer_name: options.scorerName,
+      scorer_version: options.scorerVersion,
+      log_assessments: options.logAssessments,
+    });
+    return response.jobs;
+  }
+
+  async invokeGenaiEvaluation(options: InvokeMlflowGenaiEvaluationOptions): Promise<MlflowGenaiEvaluationJob> {
+    return this.post("ajax-api/3.0/mlflow/genai/evaluate/invoke", {
+      experiment_id: options.experimentId,
+      trace_ids: options.traceIds,
+      serialized_scorers: options.serializedScorers,
+      scorer_versions: options.scorerVersions,
+    });
   }
 
   async createPromptOptimizationJob(
@@ -2722,7 +2832,11 @@ export class MlflowClient {
       path: `mlflow-artifacts:/${artifactPath}`,
       page_token: pageToken,
     });
-    return page(response.files, response.next_page_token);
+    const files = response.files?.map((file) => ({
+      ...file,
+      path: [...relativePath, file.path].join("/"),
+    }));
+    return page(files, response.next_page_token);
   }
 
   async downloadArtifactToFileByUri(artifactUri: string, artifactPath: string, destination: string): Promise<void> {
@@ -3822,6 +3936,44 @@ export class MlflowClient {
     });
   }
 
+  async upsertOnlineScoringConfig(
+    experimentId: string, name: string, sampleRate: number, filterString?: string,
+  ): Promise<MlflowOnlineScoringConfig> {
+    const response = await this.http.requestJson<{ config: MlflowOnlineScoringConfig }>(
+      "api/3.0/mlflow/scorers/online-config",
+      { method: "PUT", body: { experiment_id: experimentId, name, sample_rate: sampleRate, filter_string: filterString } },
+    );
+    return response.config;
+  }
+
+  async getOnlineScoringConfigs(scorerIds: readonly string[]): Promise<MlflowOnlineScoringConfig[]> {
+    if (scorerIds.length === 0) return [];
+    const response = await this.get<{ configs: MlflowOnlineScoringConfig[] }>(
+      "api/3.0/mlflow/scorers/online-configs", { scorer_ids: scorerIds },
+    );
+    return response.configs;
+  }
+
+  async listGatewaySupportedProviders(): Promise<string[]> {
+    const response = await this.get<{ providers: string[] }>("ajax-api/3.0/mlflow/gateway/supported-providers", {});
+    return response.providers;
+  }
+
+  async listGatewaySupportedModels(provider?: string): Promise<MlflowGatewayModelInfo[]> {
+    const response = await this.get<{ models: MlflowGatewayModelInfo[] }>(
+      "ajax-api/3.0/mlflow/gateway/supported-models", { provider },
+    );
+    return response.models;
+  }
+
+  async getGatewayProviderConfig(provider: string): Promise<MlflowGatewayProviderConfigResponse> {
+    return this.get("ajax-api/3.0/mlflow/gateway/provider-config", { provider });
+  }
+
+  async getGatewaySecretsConfig(): Promise<MlflowGatewaySecretsConfig> {
+    return this.get("ajax-api/3.0/mlflow/gateway/secrets/config", {});
+  }
+
   async createGatewaySecret(options: CreateMlflowGatewaySecretOptions): Promise<MlflowGatewaySecret> {
     const response = await this.post<GatewaySecretResponse>("api/3.0/mlflow/gateway/secrets/create", options);
     return response.secret;
@@ -4818,10 +4970,10 @@ export class MlflowClient {
       }
       const credentials = [...upload.credentials].sort((left, right) => left.part_number - right.part_number);
       if (credentials.some((credential, index) => credential.part_number !== index + 1 || typeof credential.url !== "string" ||
-        credential.url.length === 0 || (credential.headers !== undefined && (!Array.isArray(credential.headers) ||
-          credential.headers.some((header) => typeof header.key !== "string" || typeof header.value !== "string"))))) {
+        credential.url.length === 0)) {
         throw new MlflowError(`The tracking server returned invalid multipart credentials for ${owner}.`);
       }
+      const credentialHeaders = credentials.map((credential) => multipartCredentialHeaders(credential.headers, owner));
 
       const parts = new Array<MultipartUploadPart>(credentials.length);
       let nextPart = 0;
@@ -4835,7 +4987,7 @@ export class MlflowClient {
           const credential = credentials[index]!;
           const start = (credential.part_number - 1) * partSizeBytes;
           const chunk = body.slice(start, Math.min(start + partSizeBytes, body.size));
-          const headers = new Headers(credential.headers?.map(({ key, value }) => [key, value] as const));
+          const headers = credentialHeaders[index]!;
           if (!headers.has("content-type")) headers.set("content-type", "application/octet-stream");
           try {
             const response = await this.http.requestCredentialRaw(credential.url, { method: "PUT", body: chunk, headers });
@@ -4875,6 +5027,31 @@ export class MlflowClient {
   private async writeArtifactStreamToFile(route: string, destination: string): Promise<void> {
     const stream = await this.requestArtifactStream(route);
     await pipeline(Readable.from(stream as AsyncIterable<Uint8Array>, { objectMode: false }), createWriteStream(destination));
+  }
+}
+
+function multipartCredentialHeaders(value: unknown, owner: string): Headers {
+  const invalid = (): never => {
+    throw new MlflowError(`The tracking server returned invalid multipart headers for ${owner}.`);
+  };
+  if (value === undefined) return new Headers();
+  if (value === null || typeof value !== "object") return invalid();
+  const entries: Array<[string, string]> = [];
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      if (entry === null || typeof entry !== "object" || typeof entry.key !== "string" || typeof entry.value !== "string") return invalid();
+      entries.push([entry.key, entry.value]);
+    }
+  } else {
+    for (const [key, header] of Object.entries(value)) {
+      if (typeof header !== "string") return invalid();
+      entries.push([key, header]);
+    }
+  }
+  try {
+    return new Headers(entries);
+  } catch {
+    return invalid();
   }
 }
 
@@ -4982,6 +5159,19 @@ function isDirectCloudArtifactUri(uri: string): boolean {
   return /^s3:/i.test(uri) || /^gs:/i.test(uri) || /^wasbs:/i.test(uri);
 }
 
+function isArtifactBackedTrace(info: TraceInfoV3): boolean {
+  const location = info.tags["mlflow.trace.spansLocation"];
+  return location === "ARTIFACT_REPO" || (location === undefined && info.tags["mlflow.artifactLocation"] !== undefined);
+}
+
+function isMissingTraceArtifact(error: unknown): boolean {
+  if (error instanceof MlflowError) return error.status === 404;
+  if (typeof error !== "object" || error === null) return false;
+  const detail = error as { code?: string | number; statusCode?: number; $metadata?: { httpStatusCode?: number } };
+  return detail.code === "ENOENT" || detail.code === "NoSuchKey" || detail.code === 404
+    || detail.statusCode === 404 || detail.$metadata?.httpStatusCode === 404;
+}
+
 function createDirectArtifactRepository(uri: string): DirectArtifactRepository {
   if (/^s3:/i.test(uri)) return new MlflowS3ArtifactRepository(uri);
   if (/^gs:/i.test(uri)) return new MlflowGcsArtifactRepository(uri);
@@ -5001,10 +5191,9 @@ function assertMetricNumber(value: number): void {
   if (typeof value !== "number") throw new TypeError("Metric values must be numbers.");
 }
 
-function validateLogBatch(runId: string, metrics: Metric[], params: Param[], tags: RunTag[]): void {
-  const total = metrics.length + params.length + tags.length;
-  if (metrics.length > 1000 || params.length > 100 || tags.length > 100 || total > 1000) {
-    throw new RangeError("MLflow log batches allow up to 1000 metrics, 100 params, 100 tags, and 1000 total entries.");
+function validateLogBatch(metrics: Metric[], params: Param[], tags: RunTag[]): void {
+  if (new Set(params.map((param) => param.key)).size !== params.length) {
+    throw new TypeError("Log batch parameter keys must be unique.");
   }
 
   for (const metric of metrics) {
@@ -5015,15 +5204,45 @@ function validateLogBatch(runId: string, metrics: Metric[], params: Param[], tag
   for (const entry of metrics) assertKeyLength(entry.key, 250, "metric key");
   for (const entry of params) {
     assertKeyLength(entry.key, 250, "param key");
-    assertKeyLength(entry.value, 250, "param value");
+    assertKeyLength(entry.value, 6000, "param value");
   }
   for (const entry of tags) {
     assertKeyLength(entry.key, 250, "tag key");
-    assertKeyLength(entry.value, 250, "tag value");
+    assertKeyLength(entry.value, 8000, "tag value");
   }
 
-  const payloadSize = new TextEncoder().encode(serializeMlflowJson({ run_id: runId, metrics, params, tags })).byteLength;
-  if (payloadSize > 1_000_000) throw new RangeError("An MLflow log batch must be smaller than 1 MB.");
+}
+
+function splitLogBatches(runId: string, metrics: Metric[], params: Param[], tags: RunTag[]): Array<Required<LogBatchData>> {
+  const maxBytes = 1_000_000;
+  const emptySize = Buffer.byteLength(serializeMlflowJson({ run_id: runId, metrics: [], params: [], tags: [] }));
+  const batches: Array<Required<LogBatchData>> = [];
+  let metricOffset = 0;
+  let paramOffset = 0;
+  let tagOffset = 0;
+  while (metricOffset < metrics.length || paramOffset < params.length || tagOffset < tags.length) {
+    const batch: Required<LogBatchData> = { metrics: [], params: [], tags: [] };
+    let size = emptySize;
+    let count = 0;
+    const append = <T>(source: T[], target: T[], offset: number, limit: number): number => {
+      while (offset < source.length && target.length < limit && count < 1000) {
+        const entry = source[offset]!;
+        const entrySize = Buffer.byteLength(serializeMlflowJson(entry)) + (target.length === 0 ? 0 : 1);
+        if (size + entrySize > maxBytes) break;
+        target.push(entry);
+        size += entrySize;
+        count += 1;
+        offset += 1;
+      }
+      return offset;
+    };
+    paramOffset = append(params, batch.params, paramOffset, 100);
+    tagOffset = append(tags, batch.tags, tagOffset, 100);
+    metricOffset = append(metrics, batch.metrics, metricOffset, 1000);
+    if (count === 0) throw new RangeError("An individual MLflow log entry exceeds the 1 MB request limit.");
+    batches.push(batch);
+  }
+  return batches;
 }
 
 function assertInteger(value: number, label: string): void {

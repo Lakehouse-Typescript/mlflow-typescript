@@ -1,4 +1,4 @@
-import { randomInt } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import type {
   DetectMlflowIssuesOptions,
   MlflowIssue,
@@ -19,11 +19,13 @@ import { compileTraceFilter } from "./trace-filter.js";
 const candidateTraceLimit = 500;
 const sampledSessionLimit = 100;
 const findingLimit = 100;
+const leaseMs = 60_000;
 
 interface ScheduledDetection {
   run: MlflowIssueDetectionRun;
   request: CreateIssueDetectionRunOptions;
   controller: AbortController;
+  detector?: MlflowIssueDetector;
   scheduleContext?: { scheduleId: string; lastRunTimeMs: number };
   task?: Promise<void>;
 }
@@ -35,6 +37,7 @@ interface NormalizedFinding extends MlflowIssueFinding {
 }
 
 export class MlflowIssueDetectionService {
+  private readonly owner = randomUUID();
   private readonly active = new Map<string, ScheduledDetection>();
   private readonly queue: ScheduledDetection[] = [];
   private running = 0;
@@ -42,6 +45,8 @@ export class MlflowIssueDetectionService {
   private pumpScheduled = false;
   private schedulePump: Promise<void> | undefined;
   private readonly scheduleTimer: ReturnType<typeof setInterval>;
+  private readonly leaseTimer: ReturnType<typeof setInterval>;
+  private leaseMaintenance: Promise<void> | undefined;
 
   constructor(
     private readonly store: MlflowStore,
@@ -53,6 +58,23 @@ export class MlflowIssueDetectionService {
     }
     this.scheduleTimer = setInterval(() => this.queueSchedulePump(), 5_000);
     this.scheduleTimer.unref();
+    this.leaseTimer = setInterval(() => {
+      if (this.closing || this.leaseMaintenance !== undefined) return;
+      const task = this.maintainLeases().catch(() => undefined).finally(() => {
+        if (this.leaseMaintenance === task) this.leaseMaintenance = undefined;
+      });
+      this.leaseMaintenance = task;
+    }, 5_000);
+    this.leaseTimer.unref();
+  }
+
+  private async maintainLeases(): Promise<void> {
+    await this.store.ready;
+    if (this.active.size > 0) {
+      const owned = await this.store.renewIssueDetectionLeases(this.owner, leaseMs);
+      for (const [id, job] of this.active) if (!owned.has(id)) job.controller.abort();
+    }
+    await this.store.failInterruptedIssueDetectionRuns();
   }
 
   async createSchedule(options: CreateMlflowIssueDetectionScheduleOptions): Promise<MlflowIssueDetectionSchedule> {
@@ -82,15 +104,18 @@ export class MlflowIssueDetectionService {
     return this.store.deleteIssueDetectionSchedule(scheduleId);
   }
 
-  async start(options: DetectMlflowIssuesOptions): Promise<MlflowIssueDetectionRun> {
-    return await this.startWithScheduleContext(options);
+  async start(options: DetectMlflowIssuesOptions, detector?: MlflowIssueDetector, uiCategories?: string[], exclusive = false): Promise<MlflowIssueDetectionRun> {
+    return await this.startWithScheduleContext(options, undefined, detector, uiCategories, exclusive);
   }
 
   private async startWithScheduleContext(
     options: DetectMlflowIssuesOptions,
     scheduleContext?: { scheduleId: string; lastRunTimeMs: number },
+    detector?: MlflowIssueDetector,
+    uiCategories?: string[],
+    exclusive = false,
   ): Promise<MlflowIssueDetectionRun> {
-    if (this.detector === undefined) {
+    if (detector === undefined && this.detector === undefined) {
       throw new MlflowServiceError("NOT_IMPLEMENTED", 501, "Configure an issue detector to start issue detection runs.");
     }
     if (this.closing) throw new MlflowServiceError("INVALID_STATE", 503, "Issue detection is shutting down.");
@@ -114,17 +139,22 @@ export class MlflowIssueDetectionService {
     const request: CreateIssueDetectionRunOptions = {
       experimentId: options.experimentId,
       model: options.model,
+      ownerId: this.owner,
+      leaseUntil: Date.now() + leaseMs,
       ...(options.filterString === undefined ? {} : { filterString: options.filterString }),
       ...(traceIds === undefined ? {} : { traceIds }),
       ...(options.idempotencyToken === undefined ? {} : { idempotencyToken: options.idempotencyToken }),
+      ...(uiCategories === undefined ? {} : { uiCategories }),
+      ...(exclusive ? { exclusive: true } : {}),
     };
     const created = await this.store.createIssueDetectionRun(request);
-    if (created.created) this.schedule(created.issueDetectionRun, request, scheduleContext);
+    if (created.created) this.schedule(created.issueDetectionRun, request, scheduleContext, detector);
     return created.issueDetectionRun;
   }
 
-  get(runId: string): Promise<MlflowIssueDetectionRun> {
-    return this.store.getIssueDetectionRun(runId);
+  async get(runId: string): Promise<MlflowIssueDetectionRun> {
+    await this.store.failInterruptedIssueDetectionRuns(runId);
+    return await this.store.getIssueDetectionRun(runId);
   }
 
   async cancel(runId: string): Promise<MlflowIssueDetectionRun> {
@@ -138,6 +168,8 @@ export class MlflowIssueDetectionService {
     if (this.closing) return;
     this.closing = true;
     clearInterval(this.scheduleTimer);
+    clearInterval(this.leaseTimer);
+    await this.leaseMaintenance;
     await this.schedulePump;
     const jobs = [...this.active.values()];
     for (const job of jobs) {
@@ -191,9 +223,11 @@ export class MlflowIssueDetectionService {
     run: MlflowIssueDetectionRun,
     request: CreateIssueDetectionRunOptions,
     scheduleContext?: { scheduleId: string; lastRunTimeMs: number },
+    detector?: MlflowIssueDetector,
   ): void {
     const controller = new AbortController();
-    const job: ScheduledDetection = { run, request, controller, ...(scheduleContext === undefined ? {} : { scheduleContext }) };
+    const job: ScheduledDetection = { run, request, controller, ...(scheduleContext === undefined ? {} : { scheduleContext }),
+      ...(detector === undefined ? {} : { detector }) };
     this.active.set(run.run_id, job);
     this.queue.push(job);
     this.queuePump();
@@ -216,7 +250,7 @@ export class MlflowIssueDetectionService {
         this.active.delete(job.run.run_id);
         continue;
       }
-      const detector = this.detector;
+      const detector = job.detector ?? this.detector;
       if (detector === undefined) {
         try {
           await this.store.finishIssueDetectionRun(job.run.run_id, "failed", "No issue detector is configured.");
@@ -268,6 +302,7 @@ export class MlflowIssueDetectionService {
     detector: MlflowIssueDetector,
     signal: AbortSignal,
   ): Promise<void> {
+    if (!(await this.store.ownsIssueDetectionRun(run.run_id, this.owner))) return;
     const traces = await this.selectTraces(request);
     await this.store.setRunTag(run.run_id, "total_traces", String(traces.length));
     const traceById = new Map(traces.map((trace) => [trace.trace_info.trace_id, trace]));
@@ -277,14 +312,16 @@ export class MlflowIssueDetectionService {
       traceById,
       issues,
     );
-    if (signal.aborted || (await this.store.getIssueDetectionRun(run.run_id)).status !== "running") return;
+    if (signal.aborted || !(await this.store.ownsIssueDetectionRun(run.run_id, this.owner))) return;
 
     const issueById = new Map(issues.map((issue) => [issue.issue_id, issue]));
+    let newIssueCount = 0;
     for (const finding of findings) {
-      if (signal.aborted) return;
+      if (signal.aborted || !(await this.store.ownsIssueDetectionRun(run.run_id, this.owner))) return;
       const affectedTraces = finding.traceIds.map((traceId) => traceById.get(traceId)!);
       const lastSeenTimestamp = Math.max(...affectedTraces.map((trace) => Date.parse(trace.trace_info.request_time)));
       const existingIssue = finding.existingIssueId === undefined ? undefined : issueById.get(finding.existingIssueId);
+      if (existingIssue === undefined) newIssueCount++;
       const issue = existingIssue === undefined
         ? await this.store.createIssue({
           experimentId: request.experimentId,
@@ -321,11 +358,15 @@ export class MlflowIssueDetectionService {
         });
       }
     }
-    if (signal.aborted) return;
+    if (signal.aborted || !(await this.store.ownsIssueDetectionRun(run.run_id, this.owner))) return;
     const selectedTraceIds = traces.map((trace) => trace.trace_info.trace_id);
     for (let index = 0; index < selectedTraceIds.length; index += 100) {
+      if (signal.aborted || !(await this.store.ownsIssueDetectionRun(run.run_id, this.owner))) return;
       await this.store.linkTracesToRun(selectedTraceIds.slice(index, index + 100), run.run_id);
     }
+    await this.store.setRunTag(run.run_id, "total_traces_analyzed", String(traces.length));
+    await this.store.setRunTag(run.run_id, "issue_count", String(findings.length));
+    await this.store.setRunTag(run.run_id, "new_issue_count", String(newIssueCount));
     await this.store.finishIssueDetectionRun(run.run_id, "succeeded");
   }
 

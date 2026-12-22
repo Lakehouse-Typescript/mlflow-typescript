@@ -1,4 +1,6 @@
 import type { MlflowClient } from "./client.js";
+import { recordLlmTokenUsage } from "./llm-usage.js";
+import { mapSdkPromise } from "./sdk-promise.js";
 import { beginMlflowTrace } from "./tracing.js";
 import type { MlflowTraceSession } from "./tracing.js";
 import type { MlflowTraceOptions } from "./types.js";
@@ -110,9 +112,10 @@ function invokeAnthropic(
   }
 
   if (isPromiseLike(response)) {
-    return Promise.resolve(response).then(
+    return mapSdkPromise(response,
       (value) => captureResponse(value, trace, options),
       (error: unknown) => failTrace(trace, error, "The Anthropic request failed and its trace could not be exported."),
+      trace,
     );
   }
   return captureResponse(response, trace, options);
@@ -129,8 +132,9 @@ function wrapMessageStream(
   trace: MlflowTraceSession,
   options: AnthropicTracingOptions,
 ): AsyncIterable<unknown> {
-  const capture = createStreamCapture(options.maxStreamEvents ?? 10_000);
-  const iterator = source[Symbol.asyncIterator]();
+  const capture = createStreamCapture(options.maxStreamEvents ?? 10_000, options.captureOutputs !== false);
+  let iterator: AsyncIterator<unknown> | undefined;
+  const getIterator = (): AsyncIterator<unknown> => iterator ??= source[Symbol.asyncIterator]();
   let settled = false;
   let finishPromise: Promise<void> | undefined;
   let failPromise: Promise<void> | undefined;
@@ -163,7 +167,7 @@ function wrapMessageStream(
     async next() {
       let result: IteratorResult<unknown>;
       try {
-        result = await iterator.next();
+        result = await getIterator().next();
       } catch (error) {
         await fail(error);
         throw error;
@@ -178,7 +182,8 @@ function wrapMessageStream(
     async return(value?: unknown) {
       let result: IteratorResult<unknown>;
       try {
-        result = iterator.return === undefined ? { done: true, value } : await iterator.return(value);
+        const current = getIterator();
+        result = current.return === undefined ? { done: true, value } : await current.return(value);
       } catch (error) {
         await fail(error);
         throw error;
@@ -187,13 +192,14 @@ function wrapMessageStream(
       return result;
     },
     async throw(error?: unknown) {
-      if (iterator.throw === undefined) {
+      const current = getIterator();
+      if (current.throw === undefined) {
         await fail(error);
         throw error;
       }
       let result: IteratorResult<unknown>;
       try {
-        result = await iterator.throw(error);
+        result = await current.throw(error);
       } catch (streamError) {
         await fail(streamError);
         throw streamError;
@@ -217,7 +223,7 @@ function wrapMessageStream(
     Reflect.apply(on, source, ["end", () => { void finish(capture.result()).catch(() => undefined); }]);
   }
 
-  return new Proxy(source as object, {
+  const streamProxy = new Proxy(source as object, {
     get(target, property) {
       if (property === Symbol.asyncIterator) return () => wrappedIterator;
       if (property === "toReadableStream") return () => readableStreamFrom(wrappedIterator);
@@ -232,9 +238,14 @@ function wrapMessageStream(
           (error: unknown) => failTrace(trace, error, "The Anthropic stream failed and its trace could not be exported."),
         );
       }
-      return typeof value === "function" ? value.bind(target) : value;
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        const result: unknown = Reflect.apply(value, target, args);
+        return result === target ? streamProxy : result;
+      };
     },
-  }) as AsyncIterable<unknown>;
+  });
+  return streamProxy as AsyncIterable<unknown>;
 }
 
 function readableStreamFrom(source: AsyncIterableIterator<unknown>): ReadableStream<unknown> {
@@ -263,7 +274,7 @@ interface AnthropicStreamCapture {
   result(): unknown;
 }
 
-function createStreamCapture(maxEvents: number): AnthropicStreamCapture {
+function createStreamCapture(maxEvents: number, captureOutputs: boolean): AnthropicStreamCapture {
   const events: unknown[] = [];
   const outputText: string[] = [];
   const seen = new WeakSet<object>();
@@ -278,6 +289,7 @@ function createStreamCapture(maxEvents: number): AnthropicStreamCapture {
         if (seen.has(value)) return false;
         seen.add(value);
       }
+      if (!captureOutputs) return true;
       if (events.length < maxEvents) events.push(value);
       else truncated = true;
       if (getProperty(value, "type") !== "content_block_delta") return true;
@@ -298,28 +310,18 @@ function recordStreamAttributes(trace: MlflowTraceSession, event: unknown): void
   if (type === "message_start") {
     const message = getProperty(event, "message");
     setStringAttribute(trace, "gen_ai.response.model", getProperty(message, "model"));
-    recordUsage(trace, getProperty(message, "usage"));
+    recordLlmTokenUsage(trace, getProperty(message, "usage"), "anthropic");
   } else if (type === "message_delta") {
     const delta = getProperty(event, "delta");
     setStringAttribute(trace, "gen_ai.response.finish_reasons", getProperty(delta, "stop_reason"));
-    recordUsage(trace, getProperty(event, "usage"));
+    recordLlmTokenUsage(trace, getProperty(event, "usage"), "anthropic");
   }
 }
 
 function recordResponseAttributes(trace: MlflowTraceSession, response: unknown): void {
   setStringAttribute(trace, "gen_ai.response.model", getProperty(response, "model"));
   setStringAttribute(trace, "gen_ai.response.finish_reasons", getProperty(response, "stop_reason"));
-  recordUsage(trace, getProperty(response, "usage"));
-}
-
-function recordUsage(trace: MlflowTraceSession, usage: unknown): void {
-  for (const [sourceName, attributeName] of [
-    ["input_tokens", "gen_ai.usage.input_tokens"],
-    ["output_tokens", "gen_ai.usage.output_tokens"],
-  ]) {
-    const value = getProperty(usage, sourceName);
-    if (typeof value === "number" && Number.isFinite(value)) trace.context.setAttribute(attributeName, value);
-  }
+  recordLlmTokenUsage(trace, getProperty(response, "usage"), "anthropic");
 }
 
 function setStringAttribute(trace: MlflowTraceSession, name: string, value: unknown): void {

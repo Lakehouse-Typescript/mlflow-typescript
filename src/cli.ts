@@ -2494,13 +2494,32 @@ async function runProject(args: string[]): Promise<void> {
     return;
   }
   const options = parseProjectRunArguments(args);
-  const result = await runMlflowProject(options);
-  process.stdout.write([
-    `Project '${result.projectName}' completed`,
-    `  entry point: ${result.entryPoint}`,
-    `  run ID: ${result.runId}`,
-    `  status: ${result.status}`,
-  ].join("\n") + "\n");
+  const controller = new AbortController();
+  let interrupt: NodeJS.Signals | undefined;
+  const stop = (signal: NodeJS.Signals): void => {
+    interrupt ??= signal;
+    controller.abort();
+  };
+  const onInterrupt = (): void => stop("SIGINT");
+  const onTerminate = (): void => stop("SIGTERM");
+  process.on("SIGINT", onInterrupt);
+  process.on("SIGTERM", onTerminate);
+  try {
+    const result = await runMlflowProject({ ...options, signal: controller.signal });
+    process.stdout.write([
+      `Project '${result.projectName}' completed`,
+      `  entry point: ${result.entryPoint}`,
+      `  run ID: ${result.runId}`,
+      `  status: ${result.status}`,
+    ].join("\n") + "\n");
+  } catch (error) {
+    if (interrupt === undefined) throw error;
+    process.stderr.write("Project execution was cancelled.\n");
+    process.exitCode = interrupt === "SIGINT" ? 130 : 143;
+  } finally {
+    process.off("SIGINT", onInterrupt);
+    process.off("SIGTERM", onTerminate);
+  }
 }
 
 function parseProjectRunArguments(args: string[]): MlflowProjectRunOptions {
@@ -2510,17 +2529,24 @@ function parseProjectRunArguments(args: string[]): MlflowProjectRunOptions {
   let subdirectory: string | undefined;
   let experimentId: string | undefined;
   let experimentName: string | undefined;
+  let runId: string | undefined;
   let runName: string | undefined;
   let trackingUri: string | undefined;
   let workspace: string | undefined;
   let storageDir: string | undefined;
   let envManager: MlflowProjectEnvironmentManager | undefined;
   let pythonExecutable: string | undefined;
+  let buildImage = false;
+  const dockerArgs: Record<string, string | boolean> = Object.create(null) as Record<string, string | boolean>;
   const parameters: Record<string, string> = {};
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index]!;
     if (argument === "--no-conda") {
       envManager = "local";
+      continue;
+    }
+    if (argument === "--build-image") {
+      buildImage = true;
       continue;
     }
     if (!argument.startsWith("-") && projectUri === undefined) {
@@ -2537,10 +2563,16 @@ function parseProjectRunArguments(args: string[]): MlflowProjectRunOptions {
       const key = value.slice(0, separator);
       if (Object.hasOwn(parameters, key)) throw new Error(`Project parameter '${key}' was supplied more than once.`);
       parameters[key] = value.slice(separator + 1);
+    } else if (argument === "-A" || argument === "--docker-args") {
+      const separator = value.indexOf("=");
+      const key = separator < 0 ? value : value.slice(0, separator);
+      if (!key || Object.hasOwn(dockerArgs, key)) throw new Error(`Docker argument '${key}' is empty or repeated.`);
+      dockerArgs[key] = separator < 0 ? true : value.slice(separator + 1);
     } else if (argument === "-v" || argument === "--version") version = value;
     else if (argument === "--subdirectory") subdirectory = value;
     else if (argument === "--experiment-id") experimentId = value;
     else if (argument === "--experiment-name") experimentName = value;
+    else if (argument === "--run-id") runId = value;
     else if (argument === "--run-name") runName = value;
     else if (argument === "--tracking-uri") trackingUri = value;
     else if (argument === "--workspace") workspace = value;
@@ -2558,18 +2590,21 @@ function parseProjectRunArguments(args: string[]): MlflowProjectRunOptions {
     ...(subdirectory === undefined ? {} : { subdirectory }),
     ...(experimentId === undefined ? {} : { experimentId }),
     ...(experimentName === undefined ? {} : { experimentName }),
+    ...(runId === undefined ? {} : { runId }),
     ...(runName === undefined ? {} : { runName }),
     ...(trackingUri === undefined ? {} : { trackingUri }),
     ...(workspace === undefined ? {} : { workspace }),
     ...(storageDir === undefined ? {} : { storageDir }),
     ...(envManager === undefined ? {} : { envManager }),
     ...(pythonExecutable === undefined ? {} : { pythonExecutable }),
+    ...(buildImage ? { buildImage } : {}),
+    ...(Object.keys(dockerArgs).length === 0 ? {} : { dockerArgs }),
   };
 }
 
 function parseProjectEnvironmentManager(value: string): MlflowProjectEnvironmentManager {
-  if (value === "local" || value === "virtualenv" || value === "uv" || value === "conda") return value;
-  throw new Error("--env-manager must be local, virtualenv, uv, or conda.");
+  if (value === "local" || value === "virtualenv" || value === "uv" || value === "conda" || value === "docker") return value;
+  throw new Error("--env-manager must be local, virtualenv, uv, conda, or docker.");
 }
 
 function printProjectRunHelp(): void {
@@ -2584,10 +2619,13 @@ function printProjectRunHelp(): void {
     "  -P, --parameter <key=value>    Entry point parameter; repeat to add parameters",
     "  -v, --version <ref>            Git branch, tag, or commit",
     "      --subdirectory <path>      Project directory inside the source",
-    "      --env-manager <name>       local, virtualenv, uv, or conda",
+    "      --env-manager <name>       local, virtualenv, uv, conda, or docker",
+    "      --build-image              Build a Docker project image",
+    "  -A, --docker-args <name=value> Docker run option or flag; repeat to add options",
     "      --python-executable <path> Python override for virtualenv or uv",
     "      --experiment-id <id>       Target experiment (default: MLFLOW_EXPERIMENT_ID or 0)",
     "      --experiment-name <name>   Find or create the target experiment",
+    "      --run-id <id>              Reuse an existing run",
     "      --run-name <name>          Name for the tracked run",
     "      --tracking-uri <URI>       Tracking server (default: MLFLOW_TRACKING_URI or localhost:5000)",
     "      --workspace <name>         Target workspace (default: MLFLOW_WORKSPACE)",

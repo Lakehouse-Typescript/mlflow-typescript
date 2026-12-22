@@ -13,28 +13,40 @@
   },
   "files": [
     "dist/",
+    "data/",
     "examples/",
     "README.md",
+    "CHANGELOG.md",
     "ROADMAP.md",
     "LICENSE"
   ],
   "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     }
   },
   "scripts": {
+    "lint": "npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
     "build": "npm run clean && tsc -p tsconfig.json",
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "start": "node dist/cli.js server",
+    "test": "npm run build && node --test test/*.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {
+    "@anthropic-ai/sdk": "^1.21.0",
+    "@babel/parser": ">=7.29.21",
     "@types/better-sqlite3": "^9.6.0",
     "@types/mssql": "^12.3.2",
     "@types/node": "^24.19.4",
     "@types/pg": "^8.23.1",
+    "openai": "^7.74.1",
     "typescript": "^7.0.2"
   },
   "dependencies": {
@@ -47,6 +59,7 @@
     "@google-cloud/storage": "^9.0.0",
     "better-sqlite3": "^13.2.0",
     "fastify": "^5.12.9",
+    "graphql": "^16.15.0",
     "hyparquet": "^1.35.1",
     "hyparquet-compressors": "^1.1.5",
     "hyparquet-writer": "^0.18.9",

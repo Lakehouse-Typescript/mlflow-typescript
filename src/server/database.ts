@@ -60,16 +60,30 @@ export function sqlitePathFromUri(value: string): string {
   return resolve(value);
 }
 
+interface SqliteConnectionLock {
+  tail: Promise<void>;
+  references: number;
+}
+
+const sqliteConnectionLocks = new Map<string, SqliteConnectionLock>();
+
 class SqliteDatabase implements MlflowDatabase {
   readonly dialect = "sqlite" as const;
   private readonly database: BetterSqlite3.Database;
   private readonly transactionContext = new AsyncLocalStorage<boolean>();
-  private lockTail: Promise<void> = Promise.resolve();
+  private readonly lock: SqliteConnectionLock;
+  private readonly lockPath: string | undefined;
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.database = new BetterSqlite3(path);
+    this.lockPath = path === ":memory:" ? undefined : resolve(path);
+    this.lock = (this.lockPath === undefined ? undefined : sqliteConnectionLocks.get(this.lockPath))
+      ?? { tail: Promise.resolve(), references: 0 };
+    this.lock.references++;
+    if (this.lockPath !== undefined) sqliteConnectionLocks.set(this.lockPath, this.lock);
     this.database.pragma("foreign_keys = ON");
+    this.database.pragma("case_sensitive_like = ON");
     this.database.pragma("journal_mode = WAL");
     this.database.pragma("busy_timeout = 5000");
   }
@@ -125,6 +139,8 @@ class SqliteDatabase implements MlflowDatabase {
   close(): Promise<void> {
     return this.withLock(() => {
       this.database.close();
+      this.lock.references--;
+      if (this.lockPath !== undefined && this.lock.references === 0) sqliteConnectionLocks.delete(this.lockPath);
     });
   }
 
@@ -134,9 +150,9 @@ class SqliteDatabase implements MlflowDatabase {
   }
 
   private async withLock<T>(action: () => T | Promise<T>): Promise<T> {
-    const previous = this.lockTail;
+    const previous = this.lock.tail;
     let release = (): void => undefined;
-    this.lockTail = new Promise<void>((resolveLock) => {
+    this.lock.tail = new Promise<void>((resolveLock) => {
       release = resolveLock;
     });
     await previous;
@@ -970,6 +986,14 @@ function toMysqlSql(source: string, indexedColumnLengths = new Map<string, numbe
   let sql = /^\s*CREATE\s+TABLE\b/i.test(source)
     ? convertMysqlCreateTable(source, indexedColumnLengths)
     : source;
+  if (/^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(sql)) {
+    sql = sql.replace(/\s+COLLATE\s+NOCASE\b/gi, "");
+    sql = sql.replace(/\bON\s+([A-Za-z_][\w]*)\s*\(([^)]*)\)/i, (match, table: string, columns: string) => {
+      if (!mysqlLongTextIndexTables.has(table.toLowerCase())) return match;
+      const length = indexedColumnLengths.get(`${table.toLowerCase()}.value`) ?? 191;
+      return `ON ${table}(${columns.replace(/\bvalue\b/gi, `value(${length})`)})`;
+    });
+  }
   if (ignoresConflicts && /^\s*INSERT\s+INTO\b/i.test(sql)) {
     sql = sql.replace(/\bINSERT\s+INTO\b/i, "INSERT IGNORE INTO");
   }
@@ -987,10 +1011,17 @@ function toMysqlSql(source: string, indexedColumnLengths = new Map<string, numbe
     .replace(/\bjson_type\(([^,]+),\s*'\$\.issue'\)/gi, "JSON_TYPE(JSON_EXTRACT($1, '$.issue'))")
     .replace(/\bcurrent_schema\(\)/gi, "DATABASE()")
     .replace(/\bCOLLATE\s+NOCASE\b/gi, "COLLATE utf8mb4_unicode_ci")
-    .replace(/((?:[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)?|`[^`]+`))\s+LIKE\s+(\?)/gi, "LOWER($1) LIKE LOWER($2)")
+    .replace(/((?:[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)?|`[^`]+`))\s+LIKE\s+(\?)/gi, "$1 LIKE BINARY $2")
     .replace(/\s+WHERE\s+idempotency_key\s+IS\s+NOT\s+NULL\s*;?$/i, "");
   return quoteMysqlReservedIdentifiers(sql);
 }
+
+const mysqlLongTextIndexTables = new Set([
+  "trace_tags",
+  "trace_metadata",
+  "logged_model_tags",
+  "evaluation_dataset_tags",
+]);
 
 function convertMysqlCreateTable(source: string, indexedColumnLengths: Map<string, number>): string {
   const match = /^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][\w]*)\s*\(/i.exec(source);
@@ -1004,7 +1035,9 @@ function convertMysqlCreateTable(source: string, indexedColumnLengths: Map<strin
     const columnMatch = /^\s*([A-Za-z_][\w]*)\s+TEXT\b/i.exec(definition);
     if (columnMatch?.[1] === undefined) return definition;
     const columnName = columnMatch[1].toLowerCase();
-    const columnLength = indexedColumnLengths.get(`${tableName}.${columnName}`);
+    const columnLength = columnName === "value" && mysqlLongTextIndexTables.has(tableName)
+      ? undefined
+      : indexedColumnLengths.get(`${tableName}.${columnName}`);
     const mysqlType = columnLength === undefined
       ? "LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
       : `VARCHAR(${columnLength}) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`;
@@ -1019,7 +1052,7 @@ function convertMysqlCreateTable(source: string, indexedColumnLengths: Map<strin
 
 function indexedTextColumnLengths(
   statements: string[],
-  indexCharacterBudget = 767,
+  indexCharacterBudget = 700,
   maxColumnLength = 255,
 ): Map<string, number> {
   const textColumns = new Map<string, Set<string>>();
@@ -1092,20 +1125,33 @@ function indexedTextColumnLengths(
         lengths.set(key, Math.min(lengths.get(key) ?? maxColumnLength, length));
     }
   }
-  for (const foreignKey of foreignKeys) {
-    const localTextColumns = textColumns.get(foreignKey.table);
-    const referencedTextColumns = textColumns.get(foreignKey.referencedTable);
-    if (localTextColumns === undefined) continue;
-    for (let index = 0; index < Math.min(foreignKey.columns.length, foreignKey.referencedColumns.length); index += 1) {
-      const localColumn = foreignKey.columns[index]!;
-      const referencedColumn = foreignKey.referencedColumns[index]!;
-      if (!localTextColumns.has(localColumn)) continue;
-      const referencedLength = referencedTextColumns?.has(referencedColumn)
-        ? lengths.get(`${foreignKey.referencedTable}.${referencedColumn}`) ?? maxColumnLength
-        : maxColumnLength;
-      lengths.set(`${foreignKey.table}.${localColumn}`, referencedLength);
+  let changed: boolean;
+  do {
+    changed = false;
+    for (const foreignKey of foreignKeys) {
+      const localTextColumns = textColumns.get(foreignKey.table);
+      const referencedTextColumns = textColumns.get(foreignKey.referencedTable);
+      if (localTextColumns === undefined) continue;
+      for (let index = 0; index < Math.min(foreignKey.columns.length, foreignKey.referencedColumns.length); index += 1) {
+        const localColumn = foreignKey.columns[index]!;
+        const referencedColumn = foreignKey.referencedColumns[index]!;
+        if (!localTextColumns.has(localColumn)) continue;
+        const localKey = `${foreignKey.table}.${localColumn}`;
+        const referencedKey = `${foreignKey.referencedTable}.${referencedColumn}`;
+        const localLength = lengths.get(localKey) ?? maxColumnLength;
+        const referencedLength = lengths.get(referencedKey) ?? maxColumnLength;
+        const length = Math.min(localLength, referencedLength);
+        if (lengths.get(localKey) !== length) {
+          lengths.set(localKey, length);
+          changed = true;
+        }
+        if (referencedTextColumns?.has(referencedColumn) && lengths.get(referencedKey) !== length) {
+          lengths.set(referencedKey, length);
+          changed = true;
+        }
+      }
     }
-  }
+  } while (changed);
   return lengths;
 }
 

@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { stat } from "node:fs/promises";
+import { parseMlflowJson } from "../mlflow-json.js";
 import type { OtlpSpan } from "../types.js";
 import { formatMlflowAzureArtifactUri, parseMlflowAzureArtifactUri } from "../azure-artifacts.js";
 import type { MlflowArtifactStore } from "./artifact-store.js";
@@ -8,11 +9,13 @@ import type { S3MlflowArtifactStoreOptions } from "./s3-artifact-store.js";
 import { createRemoteArtifactStore } from "./remote-artifact-store.js";
 import { missingResource } from "./service-error.js";
 import { parseMlflowTraceData } from "./otlp.js";
+import { MalformedTraceArtifactError } from '../error-definitions.js';
+
 
 export const TRACE_ARTIFACT_LOCATION_TAG = "mlflow.artifactLocation";
 export const TRACE_DATA_FILE_NAME = "traces.json";
 
-export class MalformedTraceArtifactError extends Error {}
+export { MalformedTraceArtifactError } from '../error-definitions.js';
 
 interface TraceArtifactLocation {
   protocol: string;
@@ -50,7 +53,7 @@ export async function readTraceArtifactSpans(
     const payload = await repository.read(rootKey, TRACE_DATA_FILE_NAME);
     let parsed: unknown;
     try {
-      parsed = JSON.parse(Buffer.from(payload).toString("utf8")) as unknown;
+      parsed = parseMlflowJson(Buffer.from(payload).toString("utf8"));
       return parseMlflowTraceData(parsed, traceId).sort((left, right) => {
         const startDifference = BigInt(left.startTimeUnixNano) - BigInt(right.startTimeUnixNano);
         return startDifference < 0n ? -1 : startDifference > 0n ? 1 : left.spanId.localeCompare(right.spanId);

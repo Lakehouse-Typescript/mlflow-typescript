@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
+import { assertGatewayProviderAllowed } from "./gateway-catalog.js";
 import type {
   CreateMlflowGatewayEndpointOptions,
   CreateMlflowGatewayGuardrailOptions,
@@ -485,6 +486,55 @@ export class MlflowGateway {
       .get(value) as { endpoint_id: string; name: string } | undefined;
     if (row === undefined) throw missingResource("Gateway endpoint", value);
     return await this.resolveEndpoint(row.name);
+  }
+
+  async resolveDirectProvider(providerInput: string, modelInput: string, secretId?: string): Promise<MlflowGatewayRuntimeEndpoint> {
+    await this.ready;
+    const provider = requiredText(providerInput, "provider", 128).toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_.-]*$/.test(provider)) throw invalidParameter("The provider name is invalid.");
+    const model = requiredText(modelInput, "model", 256);
+    assertGatewayProviderAllowed(provider);
+    let secretValues: MlflowGatewayValueMap;
+    let authConfig: MlflowGatewayValueMap;
+    if (secretId !== undefined) {
+      const row = await this.getSecretRow(secretId);
+      if (row.provider !== null && row.provider.toLowerCase() !== provider) {
+        throw invalidParameter("The selected secret belongs to a different provider.");
+      }
+      secretValues = this.decryptSecretValues(row.secret_values_encrypted);
+      authConfig = parseValueMap(row.auth_config_json, "stored auth_config");
+      await this.validateAuthConfig(authConfig);
+    } else {
+      const variables: Record<string, string[]> = {
+        openai: ["OPENAI_API_KEY"], anthropic: ["ANTHROPIC_API_KEY"], gemini: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+      };
+      const keys = Object.hasOwn(variables, provider) ? variables[provider]! : [];
+      const apiKey = keys.map((key) => process.env[key]).find(Boolean);
+      if (!apiKey) throw invalidParameter("A saved provider secret or supported environment credential is required.");
+      secretValues = { api_key: apiKey };
+      authConfig = {};
+    }
+    if (!["openai", "anthropic", "gemini"].includes(provider) && !authConfig.api_base) {
+      throw invalidParameter("This provider requires a saved OpenAI-compatible API base or a Gateway endpoint.");
+    }
+    if (!["api_key", "token", "access_token", "openai_api_key", "anthropic_api_key", "gemini_api_key"]
+      .some((key) => Boolean(secretValues[key]))) {
+      throw invalidParameter("The selected provider secret must contain an API key or token.");
+    }
+    const now = Date.now();
+    const definition: MlflowGatewayModelDefinition = {
+      model_definition_id: "direct", name: "direct", secret_id: secretId ?? "environment",
+      secret_name: "direct", provider, model_name: model, created_at: now, last_updated_at: now,
+    };
+    const mapping: MlflowGatewayModelMapping = {
+      mapping_id: "direct", endpoint_id: "direct", model_definition_id: "direct", model_definition: definition,
+      weight: 1, linkage_type: "PRIMARY", created_at: now,
+    };
+    return {
+      endpoint: { endpoint_id: "direct", name: "direct", created_at: now, last_updated_at: now,
+        model_mappings: [mapping], tags: [], routing_strategy: "REQUEST_BASED_TRAFFIC_SPLIT", usage_tracking: false },
+      models: [{ mapping, definition, secret_values: secretValues, auth_config: authConfig }],
+    };
   }
 
   async updateEndpoint(options: UpdateMlflowGatewayEndpointOptions): Promise<MlflowGatewayEndpoint> {
@@ -974,8 +1024,7 @@ export class MlflowGateway {
       "  created_at BIGINT NOT NULL,",
       "  last_updated_at BIGINT NOT NULL,",
       "  created_by TEXT,",
-      "  last_updated_by TEXT,",
-      "  FOREIGN KEY(scorer_id, scorer_version) REFERENCES scorer_versions(scorer_id, scorer_version) ON DELETE RESTRICT",
+      "  last_updated_by TEXT",
       ");",
       "CREATE TABLE IF NOT EXISTS gateway_model_definitions (",
       "  model_definition_id TEXT PRIMARY KEY,",
@@ -1046,7 +1095,8 @@ export class MlflowGateway {
       "  created_at BIGINT NOT NULL,",
       "  last_updated_at BIGINT NOT NULL,",
       "  created_by TEXT,",
-      "  last_updated_by TEXT",
+      "  last_updated_by TEXT,",
+      "  FOREIGN KEY(scorer_id, scorer_version) REFERENCES scorer_versions(scorer_id, scorer_version) ON DELETE RESTRICT",
       ");",
       "CREATE INDEX IF NOT EXISTS gateway_guardrails_scorer_idx ON gateway_guardrails(scorer_id, scorer_version);",
       "CREATE TABLE IF NOT EXISTS gateway_endpoint_guardrails (",
@@ -1098,6 +1148,8 @@ export class MlflowGateway {
         em.created_at AS mapping_created_at, em.created_by AS mapping_created_by,
         em.linkage_type, em.fallback_order,
         md.name, md.secret_id, s.secret_name, md.provider, md.model_name,
+        md.input_cost_per_token, md.output_cost_per_token,
+        md.cache_read_input_token_cost, md.cache_creation_input_token_cost,
         md.created_at, md.last_updated_at, md.created_by, md.last_updated_by
       FROM gateway_endpoint_models em
       JOIN gateway_model_definitions md ON md.model_definition_id = em.model_definition_id
@@ -1120,18 +1172,7 @@ export class MlflowGateway {
         mapping_id: mapping.mapping_id,
         endpoint_id: mapping.endpoint_id,
         model_definition_id: mapping.model_definition_id,
-        model_definition: {
-          model_definition_id: mapping.model_definition_id,
-          name: mapping.name,
-          secret_id: mapping.secret_id,
-          secret_name: mapping.secret_name ?? "",
-          provider: mapping.provider,
-          model_name: mapping.model_name,
-          created_at: Number(mapping.created_at),
-          last_updated_at: Number(mapping.last_updated_at),
-          ...(mapping.created_by === null ? {} : { created_by: mapping.created_by }),
-          ...(mapping.last_updated_by === null ? {} : { last_updated_by: mapping.last_updated_by }),
-        },
+        model_definition: this.modelDefinitionInfo(mapping),
         weight: Number(mapping.weight),
         created_at: Number(mapping.mapping_created_at),
         ...(mapping.mapping_created_by === null ? {} : { created_by: mapping.mapping_created_by }),
@@ -1378,6 +1419,7 @@ export interface MlflowGatewayInstructionJudge {
 export function parseGatewayInstructionJudge(
   scorer: MlflowScorerVersion,
   stage?: MlflowGatewayGuardrailStage,
+  purpose: "guardrail" | "evaluation" = "guardrail",
 ): MlflowGatewayInstructionJudge {
   let serialized: unknown;
   try {
@@ -1399,8 +1441,15 @@ export function parseGatewayInstructionJudge(
   if (typeof judge.model !== "string" || judge.model.trim().length === 0) {
     throw invalidParameter("The instruction judge must use a Gateway model URI such as 'gateway:/judge-endpoint'.");
   }
-  const variables = new Set([...judge.instructions.matchAll(/\{\{\s*(inputs|outputs)\s*\}\}/g)].map((match) => match[1]));
-  if (variables.size === 0) throw invalidParameter("Guardrail instructions must include {{ inputs }} or {{ outputs }}.");
+  const pattern = purpose === "evaluation"
+    ? /\{\{\s*(inputs|outputs|trace|expectations)\s*\}\}/g
+    : /\{\{\s*(inputs|outputs)\s*\}\}/g;
+  const variables = new Set([...judge.instructions.matchAll(pattern)].map((match) => match[1]));
+  if (variables.size === 0) {
+    throw invalidParameter(purpose === "guardrail"
+      ? "Guardrail instructions must include {{ inputs }} or {{ outputs }}."
+      : "Instruction judges must include a supported template variable.");
+  }
   if (stage === "BEFORE" && !variables.has("inputs")) {
     throw invalidParameter("BEFORE guardrail instructions must include {{ inputs }}.");
   }

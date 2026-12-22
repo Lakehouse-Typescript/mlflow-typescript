@@ -1,3 +1,8 @@
+const int64Fields = new Set([
+  "start_time_unix_nano", "end_time_unix_nano", "time_unix_nano", "int_value",
+  "startTimeUnixNano", "endTimeUnixNano", "timeUnixNano", "intValue",
+]);
+
 export function serializeMlflowJson(value: unknown): string {
   const serialized = JSON.stringify(encodeMetricSpecialValues(value));
   if (serialized === undefined) throw new TypeError("The request body is not JSON serializable.");
@@ -5,7 +10,20 @@ export function serializeMlflowJson(value: unknown): string {
 }
 
 export function parseMlflowJson(value: string): unknown {
-  return decodeMetricSpecialValues(JSON.parse(value) as unknown);
+  return decodeMetricSpecialValues(parseJsonWithInt64(value));
+}
+
+export function parseJsonWithInt64(value: string): unknown {
+  // MLflow can emit protobuf int64 fields as JSON numbers. Preserve their
+  // original digits before JavaScript rounds them to a double.
+  const parseWithSource = JSON.parse as (text: string, reviver: (
+    key: string, entry: unknown, context?: { source?: string },
+  ) => unknown) => unknown;
+  return parseWithSource(value, (key, entry, context) => {
+    if (int64Fields.has(key) && typeof entry === "number" && !Number.isSafeInteger(entry)
+      && context?.source !== undefined && /^-?\d+$/.test(context.source)) return context.source;
+    return entry;
+  });
 }
 
 export function encodeMetricSpecialValues(value: unknown): unknown {

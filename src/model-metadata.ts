@@ -126,8 +126,9 @@ function serializeColumnSpec(spec: MlflowModelColumnSpec, index: number): Record
   if (spec.required !== undefined && typeof spec.required !== "boolean") {
     throw new TypeError(`${label}.required must be a boolean.`);
   }
+  const type = serializeSchemaType(spec.type, `${label}.type`);
   return {
-    type: serializeSchemaType(spec.type, `${label}.type`),
+    ...(typeof type === "string" ? { type } : type),
     ...(spec.name === undefined ? {} : { name: spec.name }),
     required: spec.required ?? true,
   };

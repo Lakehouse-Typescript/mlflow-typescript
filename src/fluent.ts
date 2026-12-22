@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { MlflowClient } from "./client.js";
-import { getActiveRunId, getLastActiveRunId } from "./active-run.js";
+import { getActiveRunId, getLastActiveRunId, getPendingActiveRun } from "./active-run.js";
 import { getActiveModelId } from "./active-model.js";
 import { getLastLoggedModelId, recordLastLoggedModelId } from "./last-logged-model.js";
 import { appendMlflowUriPath } from "./artifact-uri.js";
@@ -305,10 +305,7 @@ export async function lastActiveRun(): Promise<Run | undefined> {
 }
 
 export async function getArtifactUri(artifactPath?: string): Promise<string> {
-  const runId = getActiveRunId();
-  const run = runId === undefined
-    ? await startRun()
-    : await getMlflowClient().getRun(runId);
+  const run = await getMlflowClient().getRun(await getOrStartRunId());
   return artifactPath === undefined
     ? run.info.artifact_uri
     : appendMlflowUriPath(run.info.artifact_uri, artifactPath);
@@ -610,7 +607,10 @@ function requireActiveRunId(operation: string): string {
 }
 
 async function getOrStartRunId(): Promise<string> {
-  return getActiveRunId() ?? (await startRun()).info.run_id;
+  const runId = getActiveRunId();
+  if (runId !== undefined) return runId;
+  const pending = getPendingActiveRun();
+  return (await (pending ?? startRun())).info.run_id;
 }
 
 function withActiveRunAsModelSource(

@@ -99,7 +99,7 @@ const FIELD_MAPS: Record<SearchDomain, Record<string, string>> = {
   },
 };
 
-const CONDITION_PATTERN = /^(?:(attributes|metrics|params|tags)\s*\.\s*)?("(?:[^"]|"")*"|`(?:[^`]|``)*`|[A-Za-z_][A-Za-z0-9_.-]*)\s*(<=|>=|!=|=|<|>|ILIKE|LIKE)\s*(?:'((?:[^']|'')*)'|(-?(?:\d+(?:\.\d*)?|\.\d+))|([A-Za-z_][A-Za-z0-9_-]*))$/i;
+const CONDITION_PATTERN = /^(?:(attributes|metrics|params|tags)\s*\.\s*)?("(?:[^"]|"")*"|`(?:[^`]|``)*`|[A-Za-z_][A-Za-z0-9_.-]*)\s*(<=|>=|!=|=|<|>|ILIKE|LIKE)\s*(?:'((?:[^']|'')*)'|(-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)|([A-Za-z_][A-Za-z0-9_-]*))$/i;
 const ORDER_PATTERN = /^(?:(attributes|metrics|params|tags)\s*\.\s*)?("(?:[^"]|"")*"|`(?:[^`]|``)*`|[A-Za-z_][A-Za-z0-9_.-]*)(?:\s+(ASC|DESC))?$/i;
 
 const LIST_CONDITION_PATTERN = /^(?:(attributes|metrics|params|tags)\s*\.\s*)?("(?:[^"]|"")*"|\x60(?:[^\x60]|\x60\x60)*\x60|[A-Za-z_][A-Za-z0-9_.-]*)\s*(NOT\s+IN|IN)\s*\(([\s\S]*)\)$/i;
@@ -134,15 +134,15 @@ export function compileOrderBy(domain: SearchDomain, orderBy: string[] | undefin
 
     if (scope === "metrics" || scope === "params" || scope === "tags") {
       const metadata = metadataExpression(domain, scope);
-      parameters.push(key);
-      return `${metadata} ${direction}`;
+      parameters.push(key, key);
+      return `CASE WHEN ${metadata} IS NULL THEN 1 ELSE 0 END ASC, ${metadata} ${direction}`;
     }
 
     const field = FIELD_MAPS[domain][key];
     if (field === undefined || (domain === "modelVersion" && key === "source_path")) {
       throw invalidParameter(`Unknown order_by field '${entry}'.`);
     }
-    return `${field} ${direction}`;
+    return `CASE WHEN ${field} IS NULL THEN 1 ELSE 0 END ASC, ${field} ${direction}`;
   });
 
   return { sql: clauses.join(", "), parameters };
@@ -227,7 +227,7 @@ function parseCondition(source: string): Condition {
   return scope === undefined ? { key, operator, value } : { scope, key, operator, value };
 }
 
-function parseQuotedStringList(source: string): string[] {
+export function parseQuotedStringList(source: string): string[] {
   const values: string[] = [];
   let index = 0;
   const skipWhitespace = (): void => {

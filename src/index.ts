@@ -74,8 +74,8 @@ export { MlflowError } from "./errors.js";
 export { MlflowPromptVersion } from "./prompt.js";
 export { runMlflowMcpServer, mlflowMcpCategoriesFromEnvironment } from "./mcp.js";
 export type { MlflowMcpToolCategory, RunMlflowMcpServerOptions } from "./mcp.js";
-export { runMlflowProject } from "./projects.js";
-export type { MlflowProjectEnvironmentManager, MlflowProjectRunOptions, MlflowProjectRunResult } from "./projects.js";
+export { MlflowProjectCancelledError, runMlflowProject } from "./projects.js";
+export type { MlflowProjectDockerAuth, MlflowProjectEnvironmentManager, MlflowProjectRunOptions, MlflowProjectRunResult } from "./projects.js";
 export { tracedAnthropic } from "./anthropic.js";
 export { tracedOpenAI } from "./openai.js";
 export { createMlflowServer, MlflowTrackingServer } from "./server/app.js";
@@ -190,6 +190,8 @@ export type {
   MlflowIssueDetectionSchedule,
   MlflowIssueDetectionContext,
   MlflowIssueDetectionRun,
+  InvokeMlflowIssueDetectionOptions,
+  MlflowIssueDetectionJob,
   MlflowIssueDetectionStatus,
   MlflowIssueDetector,
   MlflowIssueFinding,
@@ -318,6 +320,16 @@ export type {
   MlflowGatewayEndpointTag,
   MlflowGatewayFallbackConfig,
   MlflowGatewayModelConfig,
+  MlflowGatewayModelInfo,
+  MlflowGatewayProviderConfig,
+  MlflowGatewayProviderConfigResponse,
+  MlflowGatewayProviderField,
+  MlflowGatewaySecretsConfig,
+  MlflowJob,
+  InvokeMlflowScorerOptions,
+  MlflowScorerInvocationJob,
+  InvokeMlflowGenaiEvaluationOptions,
+  MlflowGenaiEvaluationJob,
   MlflowGatewayModelDefinition,
   MlflowGatewayModelLinkageType,
   MlflowGatewayModelMapping,
@@ -325,6 +337,8 @@ export type {
   MlflowGatewaySecret,
   MlflowGatewayValueMap,
   MlflowScorerVersion,
+  MlflowOnlineScorer,
+  MlflowOnlineScoringConfig,
   NewTraceAssessment,
   ModelVersion,
   ModelVersionTag,

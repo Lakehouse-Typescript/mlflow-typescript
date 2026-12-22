@@ -1,34 +1,53 @@
 import { invalidParameter } from "./service-error.js";
-import type { SqlFragment } from "./filter.js";
+import { parseQuotedStringList, type SqlFragment } from "./filter.js";
+import { spanAttributeKeyHash } from "./trace-search-index.js";
 
 interface TraceCondition {
   scope?: string;
   key: string;
   operator: string;
-  value?: string | number | boolean;
+  value?: string | number | boolean | string[];
 }
 
-const CONDITION_PATTERN = /^(?:(trace|tag|tags|metadata|span)\s*\.\s*)?("(?:[^"]|"")*"|`(?:[^`]|``)*`|[A-Za-z_][A-Za-z0-9_.-]*)\s*(IS\s+NOT\s+NULL|IS\s+NULL|RLIKE|ILIKE|LIKE|<=|>=|!=|=|<|>)\s*(?:'((?:[^']|'')*)'|"((?:[^"]|"")*)"|(-?(?:\d+(?:\.\d*)?|\.\d+))|([A-Za-z_][A-Za-z0-9_-]*))?$/i;
-const ORDER_PATTERN = /^(?:trace\s*\.\s*)?("(?:[^"]|"")*"|`(?:[^`]|``)*`|[A-Za-z_][A-Za-z0-9_.-]*)(?:\s+(ASC|DESC))?$/i;
+const CONDITION_PATTERN = /^(?:(trace|attribute|attributes|tag|tags|metadata|request_metadata|span|feedback|expectation|issue)\s*\.\s*)?((?:attributes\.)?(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|[A-Za-z_][A-Za-z0-9_.-]*))\s*(IS\s+NOT\s+NULL|IS\s+NULL|NOT\s+IN|IN|RLIKE|ILIKE|LIKE|<=|>=|!=|=|<|>)\s*(.*?)$/i;
+const ORDER_PATTERN = /^(?:(trace|attribute|attributes|tag|tags|metadata|request_metadata)\s*\.\s*)?("(?:[^"]|"")*"|`(?:[^`]|``)*`|[A-Za-z_][A-Za-z0-9_.-]*)(?:\s+(ASC|DESC))?$/i;
 
 const TRACE_FIELDS: Record<string, string> = {
   trace_id: "t.trace_id",
   request_id: "t.trace_id",
+  experiment_id: "t.experiment_id",
   client_request_id: "t.client_request_id",
   name: "t.name",
   status: "t.status",
   timestamp_ms: "t.timestamp_ms",
+  timestamp: "t.timestamp_ms",
   execution_time_ms: "t.execution_time_ms",
-  end_time_ms: "(t.timestamp_ms + t.execution_time_ms)",
+  execution_time: "t.execution_time_ms",
+  end_time_ms: "(t.timestamp_ms + COALESCE(t.execution_time_ms, 0))",
+  end_time: "(t.timestamp_ms + COALESCE(t.execution_time_ms, 0))",
   run_id: "COALESCE(t.run_id, (SELECT run_meta.value FROM trace_metadata run_meta WHERE run_meta.trace_id = t.trace_id AND run_meta.key = 'run_id'))",
   request_preview: "t.request_preview",
   response_preview: "t.response_preview",
 };
 
-export function compileTraceFilter(filter: string | undefined): SqlFragment {
+export function compileTraceFilter(filter: string | undefined, experimentIds?: readonly string[]): SqlFragment {
   if (filter === undefined || filter.trim().length === 0) return { sql: "1 = 1", parameters: [] };
   const parameters: unknown[] = [];
-  const fragments = splitAnd(filter).map((source) => compileCondition(parseCondition(source), parameters));
+  const fragments: string[] = [];
+  const spanFragments: string[] = [];
+  const spanParameters: unknown[] = [];
+  for (const source of splitAnd(filter)) {
+    const condition = parseCondition(source);
+    if (condition.scope === "span" || ((condition.scope === undefined || condition.scope === "trace") && condition.key === "text")) {
+      spanFragments.push(compileSpanCondition(condition, spanParameters));
+    } else {
+      fragments.push(compileCondition(condition, parameters, experimentIds));
+    }
+  }
+  if (spanFragments.length > 0) {
+    fragments.push(`EXISTS (SELECT 1 FROM trace_spans ts WHERE ts.trace_id = t.trace_id AND ${spanFragments.join(" AND ")})`);
+    parameters.push(...spanParameters);
+  }
   return { sql: fragments.join(" AND "), parameters };
 }
 
@@ -36,20 +55,81 @@ export function compileTraceOrderBy(orderBy: string[] | undefined): SqlFragment 
   if (orderBy === undefined || orderBy.length === 0) {
     return { sql: "t.timestamp_ms DESC, t.trace_id ASC", parameters: [] };
   }
+  const parameters: unknown[] = [];
+  const observed = new Set<string>();
   const clauses = orderBy.map((entry) => {
     const match = ORDER_PATTERN.exec(entry.trim());
     if (match === null) throw invalidParameter("Invalid trace order_by expression '" + entry + "'.");
-    const key = unquoteIdentifier(match[1]!);
-    const field = Object.hasOwn(TRACE_FIELDS, key) ? TRACE_FIELDS[key] : undefined;
+    const scope = match[1]?.toLowerCase() ?? "trace";
+    const key = unquoteIdentifier(match[2]!);
+    const tag = scope === "tag" || scope === "tags";
+    const metadata = scope === "metadata" || scope === "request_metadata";
+    const field = tag || metadata
+      ? `(SELECT tv.value FROM ${tag ? "trace_tags" : "trace_metadata"} tv WHERE tv.trace_id = t.trace_id AND tv.key = ?)`
+      : Object.hasOwn(TRACE_FIELDS, key) ? TRACE_FIELDS[key] : undefined;
     if (field === undefined) throw invalidParameter("Unknown trace order_by field '" + entry + "'.");
-    const direction = match[2]?.toUpperCase() ?? "ASC";
-    return field + " " + direction;
+    const identity = `${tag ? "tag" : metadata ? "metadata" : "trace"}.${key}`;
+    if (observed.has(identity)) throw invalidParameter("Trace order_by fields must be unique.");
+    observed.add(identity);
+    const direction = match[3]?.toUpperCase() ?? "ASC";
+    if (tag || metadata) {
+      parameters.push(key, key);
+      return `CASE WHEN ${field} IS NULL THEN 1 ELSE 0 END ASC, ${field} ${direction}`;
+    }
+    return `${field} ${direction}`;
   });
-  return { sql: clauses.join(", "), parameters: [] };
+  if (!["timestamp", "timestamp_ms"].some((key) => observed.has(`trace.${key}`))) clauses.push("t.timestamp_ms DESC");
+  if (!["request_id", "trace_id"].some((key) => observed.has(`trace.${key}`))) clauses.push("t.trace_id ASC");
+  return { sql: clauses.join(", "), parameters };
 }
 
-function compileCondition(condition: TraceCondition, parameters: unknown[]): string {
+function compileCondition(condition: TraceCondition, parameters: unknown[], experimentIds?: readonly string[]): string {
   const scope = condition.scope ?? "trace";
+  if (scope === "trace" && condition.key === "name" && (condition.operator === "IN" || condition.operator === "NOT IN")) {
+    throw invalidParameter("Trace name filters do not support IN or NOT IN.");
+  }
+  if (scope === "feedback" || scope === "expectation") {
+    const { operator, value } = condition;
+    parameters.push(scope, condition.key);
+    const sourceScope = experimentIds === undefined ? "source_trace.experiment_id = t.experiment_id"
+      : experimentIds.length === 0 ? "1 = 0" : `source_trace.experiment_id IN (${experimentIds.map(() => "?").join(", ")})`;
+    if (experimentIds !== undefined) parameters.push(...experimentIds);
+    const base = `ta.valid = 1 AND ta.search_type = ? AND ta.assessment_name = ? AND (
+      ta.trace_id = t.trace_id OR (${sourceScope} AND ta.assessment_json LIKE '%"mlflow.trace.session":%' AND EXISTS (
+        SELECT 1 FROM trace_metadata source_session JOIN trace_metadata target_session
+          ON target_session.key = 'mlflow.trace.session' AND target_session.trace_id = t.trace_id
+        WHERE source_session.trace_id = ta.trace_id AND source_session.key = 'mlflow.trace.session'
+          AND source_session.value = target_session.value
+      ))
+    )`;
+    const from = "FROM trace_assessments ta JOIN traces source_trace ON source_trace.trace_id = ta.trace_id";
+    if (operator === "IS NULL" || operator === "IS NOT NULL") {
+      return `${operator === "IS NULL" ? "NOT " : ""}EXISTS (SELECT 1 ${from} WHERE ${base})`;
+    }
+    let comparison: string;
+    if (["<", "<=", ">", ">="].includes(operator)) {
+      if (typeof value !== "number") throw invalidParameter("Assessment numeric comparisons require a number.");
+      parameters.push(value);
+      comparison = `ta.search_numeric_value ${operator} ?`;
+    } else if (operator === "=" || operator === "!=") {
+      if (typeof value !== "string") throw invalidParameter("Assessment equality filters require a quoted string.");
+      parameters.push(value, JSON.stringify(value));
+      comparison = operator === "="
+        ? "(ta.search_value_json = ? OR ta.search_value_json = ?)"
+        : "(ta.search_value_json != ? AND ta.search_value_json != ?)";
+    } else {
+      if (typeof value !== "string") throw invalidParameter("Assessment pattern filters require a string.");
+      comparison = compareValue("ta.search_value_json", operator, value, parameters);
+    }
+    return `EXISTS (SELECT 1 ${from} WHERE ${base} AND ${comparison})`;
+  }
+  if (scope === "issue") {
+    if (condition.key !== "id" || condition.operator !== "=" || typeof condition.value !== "string") {
+      throw invalidParameter("Issue filters require issue.id = 'issue-id'.");
+    }
+    parameters.push(condition.value);
+    return "EXISTS (SELECT 1 FROM trace_assessments ta WHERE ta.trace_id = t.trace_id AND ta.search_type = 'issue' AND ta.assessment_name = ?)";
+  }
   if (scope === "trace" && condition.key === "run_id" && condition.operator === "=") {
     if (typeof condition.value !== "string") throw invalidParameter("Trace run_id filters require a quoted string value.");
     const runField = TRACE_FIELDS.run_id!;
@@ -96,19 +176,6 @@ function compileCondition(condition: TraceCondition, parameters: unknown[]): str
     return "EXISTS (SELECT 1 FROM " + table + " " + alias + " WHERE " + alias + ".trace_id = t.trace_id AND " + alias + ".key = ? AND " + comparedValue + ")";
   }
 
-  if (scope === "span") {
-    const spanField = condition.key === "name" ? "ts.name" : condition.key === "type" ? "ts.span_type" : undefined;
-    if (spanField === undefined) throw invalidParameter("Unknown trace span filter field '" + condition.key + "'.");
-    if (condition.value === undefined) {
-      if (condition.operator !== "IS NULL" && condition.operator !== "IS NOT NULL") throw invalidParameter("Trace span filters require a comparison value.");
-      const exists = "EXISTS (SELECT 1 FROM trace_spans ts WHERE ts.trace_id = t.trace_id AND " + spanField + " IS NOT NULL)";
-      return condition.operator === "IS NULL" ? "NOT " + exists : exists;
-    }
-    if (typeof condition.value !== "string") throw invalidParameter("Trace span filters require a quoted string value.");
-    const comparedValue = compareValue(spanField, condition.operator, condition.value, parameters);
-    return "EXISTS (SELECT 1 FROM trace_spans ts WHERE ts.trace_id = t.trace_id AND " + comparedValue + ")";
-  }
-
   const field = Object.hasOwn(TRACE_FIELDS, condition.key) ? TRACE_FIELDS[condition.key] : undefined;
   if (field === undefined && condition.key !== "text") {
     throw invalidParameter("Unknown trace filter field '" + condition.key + "'.");
@@ -125,15 +192,49 @@ function compileCondition(condition: TraceCondition, parameters: unknown[]): str
     if (condition.operator !== "IS NULL" && condition.operator !== "IS NOT NULL") throw invalidParameter("Trace filters require a comparison value.");
     return field + " " + condition.operator;
   }
-  if (["timestamp_ms", "execution_time_ms", "end_time_ms"].includes(condition.key)) {
+  if (["timestamp", "timestamp_ms", "execution_time", "execution_time_ms", "end_time", "end_time_ms"].includes(condition.key)) {
     if (typeof condition.value !== "number" || ["LIKE", "ILIKE", "RLIKE"].includes(condition.operator)) {
       throw invalidParameter("Trace time filters require a numeric comparison.");
     }
     parameters.push(condition.value);
     return field + " " + condition.operator + " ?";
   }
+  if (Array.isArray(condition.value)) return compareList(field, condition.operator, condition.value, parameters);
   if (typeof condition.value !== "string") throw invalidParameter("Trace string filters require a quoted string value.");
   return compareValue(field, condition.operator, condition.value, parameters);
+}
+
+function compileSpanCondition(condition: TraceCondition, parameters: unknown[]): string {
+  const { key, operator, value } = condition;
+  if (key === "text" || key === "content") {
+    if (!["LIKE", "ILIKE"].includes(operator) || typeof value !== "string") {
+      throw invalidParameter("Span content filters require LIKE or ILIKE and a string.");
+    }
+    return compareValue("ts.span_json", operator, value, parameters);
+  }
+  if (key.startsWith("attributes.")) {
+    const name = key.slice("attributes.".length);
+    if (name.length === 0 || !["=", "!=", "LIKE", "ILIKE", "RLIKE", "IN", "NOT IN"].includes(operator)) {
+      throw invalidParameter("Invalid span attribute filter.");
+    }
+    parameters.push(spanAttributeKeyHash(name));
+    const comparison = Array.isArray(value) ? compareList("sa.attribute_value", operator, value, parameters)
+      : typeof value === "string" ? compareValue("sa.attribute_value", operator, value, parameters)
+        : (() => { throw invalidParameter("Span attribute filters require string values."); })();
+    return `EXISTS (SELECT 1 FROM trace_span_search_attributes sa WHERE sa.trace_id = ts.trace_id AND sa.span_id = ts.span_id AND sa.key_hash = ? AND ${comparison})`;
+  }
+  const field = key === "name" ? "ts.name" : key === "type" ? "ts.span_type"
+    : key === "status" ? "(CASE ts.status_code WHEN 1 THEN 'OK' WHEN 2 THEN 'ERROR' ELSE 'UNSET' END)" : undefined;
+  if (field === undefined) throw invalidParameter("Unknown trace span filter field '" + key + "'.");
+  if (Array.isArray(value)) return compareList(field, operator, value, parameters);
+  if (typeof value !== "string") throw invalidParameter("Span filters require a string value.");
+  return compareValue(field, operator, value, parameters);
+}
+
+function compareList(field: string, operator: string, values: string[], parameters: unknown[]): string {
+  if (operator !== "IN" && operator !== "NOT IN") throw invalidParameter("Invalid trace list comparison.");
+  parameters.push(...values);
+  return `${field} ${operator} (${values.map(() => "?").join(", ")})`;
 }
 
 function compareValue(field: string, operator: string, value: string, parameters: unknown[]): string {
@@ -188,28 +289,31 @@ function splitAnd(source: string): string[] {
 function parseCondition(source: string): TraceCondition {
   const match = CONDITION_PATTERN.exec(source);
   if (match === null) throw invalidParameter("Invalid trace filter condition '" + source + "'.");
-  const scope = match[1]?.toLowerCase();
-  const key = unquoteIdentifier(match[2]!);
+  const rawScope = match[1]?.toLowerCase();
+  const scope = rawScope === "attribute" || rawScope === "attributes" ? "trace"
+    : rawScope === "tags" ? "tag" : rawScope === "request_metadata" ? "metadata" : rawScope;
+  const identifier = match[2]!;
+  const key = identifier.startsWith("attributes.")
+    ? "attributes." + unquoteIdentifier(identifier.slice("attributes.".length))
+    : unquoteIdentifier(identifier);
   const operator = match[3]!.replace(/\s+/g, " ").toUpperCase();
+  const sourceValue = match[4]!.trim();
   if (operator === "IS NULL" || operator === "IS NOT NULL") {
-    if (match[4] !== undefined || match[5] !== undefined || match[6] !== undefined || match[7] !== undefined || match[8] !== undefined) {
-      throw invalidParameter("IS NULL trace filters do not accept a comparison value.");
-    }
+    if (sourceValue.length > 0) throw invalidParameter("IS NULL trace filters do not accept a comparison value.");
     return { ...(scope === undefined ? {} : { scope }), key, operator };
   }
-  const singleQuoted = match[4];
-  const doubleQuoted = match[5];
-  const numberValue = match[6];
-  const wordValue = match[7];
-  let value: string | number | boolean;
-  if (singleQuoted !== undefined) value = singleQuoted.replaceAll("''", "'");
-  else if (doubleQuoted !== undefined) value = doubleQuoted.replaceAll('""', '"');
-  else if (numberValue !== undefined) {
-    value = Number(numberValue);
+  let value: string | number | boolean | string[];
+  if (operator === "IN" || operator === "NOT IN") {
+    if (!sourceValue.startsWith("(") || !sourceValue.endsWith(")")) throw invalidParameter("Trace IN filters require a parenthesized list.");
+    value = parseQuotedStringList(sourceValue.slice(1, -1));
+  } else if (/^'(?:[^']|'')*'$/.test(sourceValue)) value = sourceValue.slice(1, -1).replaceAll("''", "'");
+  else if (/^"(?:[^"]|"")*"$/.test(sourceValue)) value = sourceValue.slice(1, -1).replaceAll('""', '"');
+  else if (/^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(sourceValue)) {
+    value = Number(sourceValue);
     if (!Number.isFinite(value)) throw invalidParameter("Trace filter numeric values must be finite.");
-  } else if (wordValue?.toLowerCase() === "true") value = true;
-  else if (wordValue?.toLowerCase() === "false") value = false;
-  else if (wordValue !== undefined) value = wordValue;
+  } else if (sourceValue.toLowerCase() === "true") value = true;
+  else if (sourceValue.toLowerCase() === "false") value = false;
+  else if (/^[A-Za-z_][A-Za-z0-9_-]*$/.test(sourceValue)) value = sourceValue;
   else throw invalidParameter("Trace filter condition '" + source + "' is missing a value.");
   return { ...(scope === undefined ? {} : { scope }), key, operator, value };
 }

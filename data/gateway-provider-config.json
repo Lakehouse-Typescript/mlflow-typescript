@@ -1,0 +1,449 @@
+{
+  "auth_modes": {
+    "azure": {
+      "auth_modes": [
+        {
+          "mode": "api_key",
+          "display_name": "API Key",
+          "description": "Use Azure OpenAI API Key",
+          "secret_fields": [
+            {
+              "name": "api_key",
+              "type": "string",
+              "description": "Azure OpenAI API Key",
+              "required": true
+            }
+          ],
+          "config_fields": [
+            {
+              "name": "api_base",
+              "type": "string",
+              "description": "Azure OpenAI endpoint URL",
+              "required": true
+            },
+            {
+              "name": "api_version",
+              "type": "string",
+              "description": "API version (e.g., 2024-02-01)",
+              "required": true
+            }
+          ]
+        }
+      ],
+      "default_mode": "api_key"
+    },
+    "bedrock": {
+      "auth_modes": [
+        {
+          "mode": "api_key",
+          "display_name": "API Key",
+          "description": "Use Amazon Bedrock API Key (bearer token)",
+          "secret_fields": [
+            {
+              "name": "api_key",
+              "type": "string",
+              "description": "Amazon Bedrock API Key",
+              "required": true
+            }
+          ],
+          "config_fields": [
+            {
+              "name": "aws_region_name",
+              "type": "string",
+              "description": "AWS Region",
+              "required": true
+            }
+          ]
+        },
+        {
+          "mode": "access_keys",
+          "display_name": "Access Keys",
+          "description": "Use AWS Access Key ID and Secret Access Key",
+          "secret_fields": [
+            {
+              "name": "aws_access_key_id",
+              "type": "string",
+              "description": "AWS Access Key ID",
+              "required": true
+            },
+            {
+              "name": "aws_secret_access_key",
+              "type": "string",
+              "description": "AWS Secret Access Key",
+              "required": true
+            }
+          ],
+          "config_fields": [
+            {
+              "name": "aws_region_name",
+              "type": "string",
+              "description": "AWS Region (e.g., us-east-1)",
+              "required": false
+            }
+          ]
+        },
+        {
+          "mode": "iam_role",
+          "display_name": "IAM Role Assumption",
+          "description": "Assume an IAM role using the server's ambient credentials (instance profile, IRSA, ECS task role, ~/.aws/credentials, etc.)",
+          "secret_fields": [],
+          "config_fields": [
+            {
+              "name": "aws_role_name",
+              "type": "string",
+              "description": "IAM Role ARN to assume",
+              "required": true
+            },
+            {
+              "name": "aws_region_name",
+              "type": "string",
+              "description": "AWS Region (e.g., us-east-1)",
+              "required": false
+            }
+          ]
+        },
+        {
+          "mode": "default_chain",
+          "display_name": "Default Credential Chain",
+          "description": "Use the server's default AWS credentials (instance profile, IRSA, ECS task role, ~/.aws/credentials, etc.)",
+          "secret_fields": [],
+          "config_fields": [
+            {
+              "name": "aws_role_name",
+              "type": "string",
+              "description": "IAM Role ARN to assume (optional, for cross-account access)",
+              "required": false
+            },
+            {
+              "name": "aws_session_name",
+              "type": "string",
+              "description": "Session name for assumed role",
+              "required": false
+            },
+            {
+              "name": "aws_region_name",
+              "type": "string",
+              "description": "AWS Region (e.g., us-east-1)",
+              "required": false
+            }
+          ]
+        }
+      ],
+      "default_mode": "api_key"
+    },
+    "databricks": {
+      "auth_modes": [
+        {
+          "mode": "pat_token",
+          "display_name": "Personal Access Token",
+          "description": "Use Databricks Personal Access Token",
+          "secret_fields": [
+            {
+              "name": "api_key",
+              "type": "string",
+              "description": "Databricks Personal Access Token",
+              "required": true
+            }
+          ],
+          "config_fields": [
+            {
+              "name": "api_base",
+              "type": "string",
+              "description": "Databricks workspace URL",
+              "required": true
+            }
+          ]
+        },
+        {
+          "mode": "oauth_m2m",
+          "display_name": "OAuth M2M (Service Principal)",
+          "description": "Use OAuth machine-to-machine authentication",
+          "secret_fields": [
+            {
+              "name": "client_secret",
+              "type": "string",
+              "description": "OAuth Client Secret",
+              "required": true
+            }
+          ],
+          "config_fields": [
+            {
+              "name": "api_base",
+              "type": "string",
+              "description": "Databricks workspace URL",
+              "required": true
+            },
+            {
+              "name": "client_id",
+              "type": "string",
+              "description": "OAuth Client ID",
+              "required": true
+            }
+          ]
+        }
+      ],
+      "default_mode": "pat_token"
+    },
+    "portkey": {
+      "auth_modes": [
+        {
+          "mode": "api_key",
+          "display_name": "API Key",
+          "description": "Use Portkey API Key with an optional routing target",
+          "secret_fields": [
+            {
+              "name": "api_key",
+              "type": "string",
+              "description": "Portkey API Key",
+              "required": true
+            },
+            {
+              "name": "portkey_config",
+              "type": "string",
+              "description": "Portkey config ID (e.g. pc-xxxx) or JSON config. Stored as a secret since a raw JSON config may embed upstream credentials",
+              "required": false
+            },
+            {
+              "name": "provider_api_key",
+              "type": "string",
+              "description": "Upstream provider API key (only for bare provider slugs not stored in Portkey)",
+              "required": false
+            }
+          ],
+          "config_fields": [
+            {
+              "name": "portkey_provider",
+              "type": "string",
+              "description": "Provider to route to: a Model Catalog slug (e.g. @openai-prod) or a bare provider slug (e.g. openai)",
+              "required": false
+            },
+            {
+              "name": "api_base",
+              "type": "string",
+              "description": "Portkey API Base URL (defaults to https://api.portkey.ai/v1)",
+              "required": false
+            }
+          ]
+        }
+      ],
+      "default_mode": "api_key"
+    },
+    "sagemaker": {
+      "auth_modes": [
+        {
+          "mode": "access_keys",
+          "display_name": "Access Keys",
+          "description": "Use AWS Access Key ID and Secret Access Key",
+          "secret_fields": [
+            {
+              "name": "aws_access_key_id",
+              "type": "string",
+              "description": "AWS Access Key ID",
+              "required": true
+            },
+            {
+              "name": "aws_secret_access_key",
+              "type": "string",
+              "description": "AWS Secret Access Key",
+              "required": true
+            }
+          ],
+          "config_fields": [
+            {
+              "name": "aws_region_name",
+              "type": "string",
+              "description": "AWS Region (e.g., us-east-1)",
+              "required": true
+            }
+          ]
+        },
+        {
+          "mode": "iam_role",
+          "display_name": "IAM Role Assumption",
+          "description": "Assume an IAM role using base credentials (for cross-account access)",
+          "secret_fields": [
+            {
+              "name": "aws_access_key_id",
+              "type": "string",
+              "description": "AWS Access Key ID (for assuming role)",
+              "required": true
+            },
+            {
+              "name": "aws_secret_access_key",
+              "type": "string",
+              "description": "AWS Secret Access Key",
+              "required": true
+            }
+          ],
+          "config_fields": [
+            {
+              "name": "aws_role_name",
+              "type": "string",
+              "description": "IAM Role ARN to assume",
+              "required": true
+            },
+            {
+              "name": "aws_session_name",
+              "type": "string",
+              "description": "Session name for assumed role",
+              "required": false
+            },
+            {
+              "name": "aws_region_name",
+              "type": "string",
+              "description": "AWS Region (e.g., us-east-1)",
+              "required": true
+            }
+          ]
+        },
+        {
+          "mode": "default_chain",
+          "display_name": "Default Credential Chain",
+          "description": "Use the server's default AWS credentials (instance profile, IRSA, ECS task role, ~/.aws/credentials, etc.)",
+          "secret_fields": [],
+          "config_fields": [
+            {
+              "name": "aws_role_name",
+              "type": "string",
+              "description": "IAM Role ARN to assume (optional, for cross-account access)",
+              "required": false
+            },
+            {
+              "name": "aws_session_name",
+              "type": "string",
+              "description": "Session name for assumed role",
+              "required": false
+            },
+            {
+              "name": "aws_region_name",
+              "type": "string",
+              "description": "AWS Region (e.g., us-east-1)",
+              "required": false
+            }
+          ]
+        }
+      ],
+      "default_mode": "access_keys"
+    },
+    "typesafe": {
+      "auth_modes": [
+        {
+          "mode": "api_key",
+          "display_name": "API Key",
+          "description": "Use TypeSafe API Key",
+          "secret_fields": [
+            {
+              "name": "api_key",
+              "type": "string",
+              "description": "TypeSafe API Key",
+              "required": true
+            }
+          ],
+          "config_fields": [
+            {
+              "name": "api_base",
+              "type": "string",
+              "description": "TypeSafe API Base URL (defaults to https://api.typesafe.ai/v1)",
+              "required": false
+            }
+          ]
+        }
+      ],
+      "default_mode": "api_key"
+    },
+    "vertex_ai": {
+      "auth_modes": [
+        {
+          "mode": "service_account_json",
+          "display_name": "Service Account JSON",
+          "description": "Use GCP Service Account credentials (JSON key file contents)",
+          "secret_fields": [
+            {
+              "name": "vertex_credentials",
+              "type": "string",
+              "description": "Service Account JSON key file contents",
+              "required": true
+            }
+          ],
+          "config_fields": [
+            {
+              "name": "vertex_project",
+              "type": "string",
+              "description": "GCP Project ID",
+              "required": true
+            },
+            {
+              "name": "vertex_location",
+              "type": "string",
+              "description": "GCP Region (e.g., us-central1)",
+              "required": false,
+              "default": "us-central1"
+            }
+          ]
+        },
+        {
+          "mode": "default_chain",
+          "display_name": "Application Default Credentials",
+          "description": "Use the server's Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS, gcloud auth application-default login, or attached GCE/GKE/Cloud Run service account)",
+          "secret_fields": [],
+          "config_fields": [
+            {
+              "name": "vertex_project",
+              "type": "string",
+              "description": "GCP Project ID",
+              "required": true
+            },
+            {
+              "name": "vertex_location",
+              "type": "string",
+              "description": "GCP Region (e.g., us-central1)",
+              "required": false,
+              "default": "us-central1"
+            }
+          ]
+        }
+      ],
+      "default_mode": "service_account_json"
+    }
+  },
+  "credential_env_vars": {
+    "anthropic": [
+      "ANTHROPIC_API_KEY"
+    ],
+    "azure": [
+      "AZURE_API_KEY"
+    ],
+    "bedrock": [
+      "AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY",
+      "AWS_SESSION_TOKEN"
+    ],
+    "deepseek": [
+      "DEEPSEEK_API_KEY"
+    ],
+    "gemini": [
+      "GEMINI_API_KEY"
+    ],
+    "groq": [
+      "GROQ_API_KEY"
+    ],
+    "mistral": [
+      "MISTRAL_API_KEY"
+    ],
+    "openai": [
+      "OPENAI_API_KEY"
+    ],
+    "openrouter": [
+      "OPENROUTER_API_KEY"
+    ],
+    "togetherai": [
+      "TOGETHERAI_API_KEY"
+    ],
+    "typesafe": [
+      "TYPESAFE_API_KEY"
+    ],
+    "xai": [
+      "XAI_API_KEY"
+    ]
+  }
+}

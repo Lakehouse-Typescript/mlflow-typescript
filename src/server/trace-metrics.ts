@@ -63,7 +63,7 @@ export function normalizeTraceMetricQuery(options: QueryTraceMetricsOptions): No
   }
   if (!Object.hasOwn(metricConfigs, options.viewType)) throw invalidParameter("'view_type' must be TRACES, SPANS, or ASSESSMENTS.");
   const viewConfig = metricConfigs[options.viewType];
-  const metricConfig = viewConfig[options.metricName];
+  const metricConfig = Object.hasOwn(viewConfig, options.metricName) ? viewConfig[options.metricName] : undefined;
   if (metricConfig === undefined) {
     throw invalidParameter(`Unsupported metric_name '${options.metricName}' for view_type '${options.viewType}'.`);
   }
@@ -177,7 +177,7 @@ export function aggregateTraceMetricSamples(
     const values: Record<string, number> = {};
     for (const aggregation of query.aggregations) {
       const key = aggregation.aggregation_type === "PERCENTILE"
-        ? `P${aggregation.percentile_value}`
+        ? `P${Number.isInteger(aggregation.percentile_value) ? aggregation.percentile_value!.toFixed(1) : aggregation.percentile_value}`
         : aggregation.aggregation_type;
       const result = aggregateValues(
         aggregation,
@@ -192,7 +192,7 @@ export function aggregateTraceMetricSamples(
     for (const key of dimensionKeys) {
       const leftValue = left.dimensions[key] ?? "";
       const rightValue = right.dimensions[key] ?? "";
-      const comparison = leftValue.localeCompare(rightValue);
+      const comparison = Buffer.compare(Buffer.from(leftValue), Buffer.from(rightValue));
       if (comparison !== 0) return comparison;
     }
     return 0;

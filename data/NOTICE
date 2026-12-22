@@ -1,0 +1,6 @@
+MLflow reference schema and demo data
+Copyright 2018 Databricks, Inc. All rights reserved.
+
+The GraphQL schema and demo fixtures are derived from MLflow 3.18.1,
+licensed under the Apache License, Version 2.0. The schema is exported as SDL
+and the demo fixtures are extracted into JSON for use by this implementation.

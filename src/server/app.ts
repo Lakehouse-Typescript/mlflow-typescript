@@ -1,4 +1,6 @@
 import Fastify from "fastify";
+import { executeMlflowGraphql } from "./mlflow-graphql.js";
+import { handleMlflowDemo } from "./demo-api.js";
 import multipart from "@fastify/multipart";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { Buffer } from "node:buffer";
@@ -8,11 +10,13 @@ import { createWriteStream, mkdtempSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { gunzipSync, inflateSync } from "node:zlib";
 import { parse as parseYaml } from "yaml";
+import { encodeTraceForRest } from "../trace-wire.js";
+import { parseJsonWithInt64 } from "../mlflow-json.js";
 import { autoMigrateFileStoreToSqlite } from "./file-store-migration.js";
 import {
   allowedCorsMethods,
@@ -91,6 +95,8 @@ import type {
   MlflowIssueSeverity,
   MlflowIssueStatus,
   MlflowIssueDetector,
+  MlflowIssueFinding,
+  MlflowJob,
   MlflowMcpIcon,
   MlflowMcpAccessEndpoint,
   MlflowMcpServer,
@@ -105,6 +111,7 @@ import type {
   MlflowPrompt,
   MlflowPromptOptimizationTag,
   MlflowScorerVersion,
+  MlflowOnlineScorer,
   ModelInput,
   ModelOutput,
   RegisteredModel,
@@ -145,14 +152,24 @@ import type { ParsedOtlpSpan } from "./otlp.js";
 import { parseOtlpJson, parseOtlpProtobuf } from "./otlp.js";
 import { renderMlflowHome } from "./ui.js";
 import { MlflowIssueDetectionService } from "./issue-detection.js";
+import { MlflowOnlineScoringService } from "./online-scoring.js";
+import { createInvocationPlan, MlflowScorerInvocationService } from "./scorer-invocation.js";
 import { defaultMlflowIssueDetector } from "./default-issue-detector.js";
+import { createMlflowGatewayIssueDetector } from "./gateway-issue-detector.js";
+import { MlflowTaggedIssueScheduler, experimentTag } from "./tagged-issue-scheduler.js";
+import {
+  issueCheckpointTag, issueScheduleFilterTag, issueScheduleFingerprint, issueSchedulePrioritiesTag,
+  issueScheduleStateTag, issueScheduleTag, parseTaggedIssueSchedule,
+} from "./issue-schedule-tags.js";
+import { issueSchedulePollMs } from "./issue-schedule-tags.js";
+import type { TaggedIssueSchedule } from "./issue-schedule-tags.js";
 import { MlflowPromptOptimizationService } from "./prompt-optimization.js";
 import type { MlflowPromptOptimizer } from "../types.js";
 import type { MlflowTraceArchivalServerConfig, MlflowTraceArchivalWorkspaceConfig } from "../types.js";
 import type { CreateMlflowIssueDetectionScheduleOptions, UpdateMlflowIssueDetectionScheduleOptions } from "../types.js";
 import type { MlflowArtifactStore } from "./artifact-store.js";
 import type { S3MlflowArtifactStoreOptions } from "./s3-artifact-store.js";
-import { MlflowStore } from "./store.js";
+import { MlflowStore, type ProxiedTraceArtifact } from "./store.js";
 import { MlflowNativeAuthStore } from "./auth-store.js";
 import { sqlitePathFromUri } from "./database.js";
 import {
@@ -178,8 +195,10 @@ import {
   type MlflowGatewayRuntimeEndpoint,
   type MlflowGatewayRuntimeModel,
 } from "./gateway.js";
-import { estimateGatewayCost, MlflowGatewayBudgets, type MlflowGatewayUsage } from "./gateway-budgets.js";
+import { estimateGatewayCost, gatewayCostBreakdown, MlflowGatewayBudgets, type MlflowGatewayUsage } from "./gateway-budgets.js";
 import { invokeMlflowGateway, type MlflowGatewayInvocation, type MlflowGatewayProviderResponse } from "./gateway-providers.js";
+import { gatewayProviderConfig, listGatewayModels, listGatewayProviders } from "./gateway-catalog.js";
+import { promptOptimizationJobStatus } from "./job-status.js";
 import { GatewayGuardrailViolation, runGatewayGuardrails } from "./gateway-guardrails.js";
 import type { LoggedModelSearchOptions, TraceSearchOptions } from "./store.js";
 import { invalidParameter, missingResource, MlflowServiceError } from "./service-error.js";
@@ -192,6 +211,7 @@ const rawRequestPayloads = new WeakMap<object, Buffer>();
 const packageVersion = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
 const skillArchiveUploadSlack = 1024 * 1024;
 const readOnlyWorkspacePostPaths = new Set([
+  "/graphql",
   "/api/2.0/mlflow/experiments/search",
   "/api/2.0/mlflow/experiments/search-datasets",
   "/api/2.0/mlflow/runs/search",
@@ -215,6 +235,12 @@ type ResolvedArtifact =
   | { kind: "logged-model"; modelId: string }
   | { kind: "skill"; artifactRoot: string };
 type WritableArtifact = Exclude<ResolvedArtifact, { kind: "skill" }>;
+
+interface ResolvedScorerInvocation {
+  scorer: MlflowScorerVersion;
+  configured: MlflowOnlineScorer | undefined;
+}
+type MultipartArtifact = WritableArtifact | { kind: "trace"; trace: ProxiedTraceArtifact };
 type ResolvedArtifactPath = ResolvedArtifact & { artifactPath: string; matchedUriLength: number };
 
 interface GatewayInvocationTracking {
@@ -268,7 +294,7 @@ class GatewayResponseCapture {
 
 interface MultipartUploadSession {
   uploadId: string;
-  artifact: WritableArtifact;
+  artifact: MultipartArtifact;
   artifactPath: string;
   partCount: number;
   directory: string;
@@ -278,7 +304,7 @@ interface MultipartUploadSession {
 }
 
 interface MultipartArtifactContext {
-  artifact: WritableArtifact;
+  artifact: MultipartArtifact;
   directoryPath: string[];
 }
 
@@ -303,6 +329,9 @@ export interface MlflowServerOptions {
   bodyLimit?: number;
   issueDetector?: MlflowIssueDetector;
   issueDetectionConcurrency?: number;
+  onlineScorers?: readonly MlflowOnlineScorer[];
+  onlineScoringIntervalMs?: number;
+  onlineScoringCompletionBufferMs?: number;
   promptOptimizer?: MlflowPromptOptimizer;
   promptOptimizationConcurrency?: number;
   webhookSecretEncryptionKey?: string;
@@ -334,7 +363,7 @@ type NormalizedServerAuthentication =
 type MlflowRequestPrincipal =
   | { kind: "server"; actor: string }
   | { kind: "native-user"; actor: string; username: string; isAdmin: boolean }
-  | { kind: "workspace"; actor: string; workspaceName: string; role: MlflowWorkspaceAccessRole };
+  | { kind: "workspace"; actor: string; workspaceName: string; role: MlflowWorkspaceAccessRole; tokenId: string };
 
 interface NativeAuthResourceContainer {
   resourceType: string;
@@ -347,6 +376,9 @@ interface MlflowWorkspaceRuntime {
   store: MlflowStore;
   gateway: MlflowGateway;
   issueDetection: MlflowIssueDetectionService;
+  taggedIssueScheduler: MlflowTaggedIssueScheduler;
+  onlineScoring: MlflowOnlineScoringService;
+  scorerInvocation: MlflowScorerInvocationService;
   promptOptimization: MlflowPromptOptimizationService;
   webhookDelivery: MlflowWebhookDispatcher;
   gatewayBudgets: MlflowGatewayBudgets;
@@ -365,6 +397,8 @@ export class MlflowTrackingServer {
   private readonly nativeAuthStore: MlflowNativeAuthStore | undefined;
   private readonly workspaceContext = new AsyncLocalStorage<MlflowWorkspaceRuntime>();
   private readonly workspaceRuntimes = new Map<string, MlflowWorkspaceRuntime>();
+  private taggedWorkspaceTimer: NodeJS.Timeout | undefined;
+  private taggedWorkspaceRefresh: Promise<void> | undefined;
   private readonly closingWorkspaceNames = new Set<string>();
   private readonly requestWorkspaceRuntimes = new WeakMap<FastifyRequest, MlflowWorkspaceRuntime>();
   private readonly requestPrincipals = new WeakMap<FastifyRequest, MlflowRequestPrincipal>();
@@ -382,6 +416,9 @@ export class MlflowTrackingServer {
   private readonly webhookSecretKeyPath: string | undefined;
   private readonly issueDetector: MlflowIssueDetector;
   private readonly issueDetectionConcurrency: number;
+  private readonly onlineScorers: readonly MlflowOnlineScorer[];
+  private readonly onlineScoringIntervalMs: number;
+  private readonly onlineScoringCompletionBufferMs: number;
   private readonly promptOptimizer: MlflowPromptOptimizer | undefined;
   private readonly promptOptimizationConcurrency: number;
   private readonly allowPrivateWebhookTargets: boolean;
@@ -412,6 +449,14 @@ export class MlflowTrackingServer {
 
   private get issueDetection(): MlflowIssueDetectionService {
     return this.workspaceContext.getStore()?.issueDetection ?? this.defaultRuntime.issueDetection;
+  }
+
+  private get onlineScoring(): MlflowOnlineScoringService {
+    return this.workspaceContext.getStore()?.onlineScoring ?? this.defaultRuntime.onlineScoring;
+  }
+
+  private get scorerInvocation(): MlflowScorerInvocationService {
+    return this.workspaceContext.getStore()?.scorerInvocation ?? this.defaultRuntime.scorerInvocation;
   }
 
   private get promptOptimization(): MlflowPromptOptimizationService {
@@ -455,6 +500,17 @@ export class MlflowTrackingServer {
     this.webhookSecretKeyPath = options.webhookSecretKeyPath;
     this.issueDetector = options.issueDetector ?? defaultMlflowIssueDetector;
     this.issueDetectionConcurrency = issueDetectionConcurrency;
+    this.onlineScorers = options.onlineScorers ?? [];
+    this.onlineScoringIntervalMs = options.onlineScoringIntervalMs ?? 5_000;
+    if (!Number.isSafeInteger(this.onlineScoringIntervalMs)
+      || this.onlineScoringIntervalMs < 1_000 || this.onlineScoringIntervalMs > 3_600_000) {
+      throw invalidParameter("onlineScoringIntervalMs must be an integer between 1000 and 3600000.");
+    }
+    this.onlineScoringCompletionBufferMs = options.onlineScoringCompletionBufferMs ?? 300_000;
+    if (!Number.isSafeInteger(this.onlineScoringCompletionBufferMs)
+      || this.onlineScoringCompletionBufferMs < 0 || this.onlineScoringCompletionBufferMs > 86_400_000) {
+      throw invalidParameter("onlineScoringCompletionBufferMs must be an integer between 0 and 86400000.");
+    }
     this.promptOptimizer = options.promptOptimizer;
     this.promptOptimizationConcurrency = options.promptOptimizationConcurrency ?? 2;
     if (this.workspacesEnabled && this.artifactStore !== undefined && this.workspaceArtifactStoreFactory === undefined) {
@@ -487,6 +543,7 @@ export class MlflowTrackingServer {
     this.app = Fastify({
       logger: options.logger ?? false,
       bodyLimit: this.bodyLimit,
+      pluginTimeout: 120_000,
       rewriteUrl: (request) => {
         const url = request.url ?? "/";
         const path = url.split("?", 1)[0];
@@ -533,7 +590,7 @@ export class MlflowTrackingServer {
       try {
         const raw = Buffer.from(body);
         const decoded = decodeContentEncoding(raw, request.headers["content-encoding"], this.bodyLimit);
-        const parsed: unknown = JSON.parse(decoded.toString("utf8"));
+        const parsed = parseJsonWithInt64(decoded.toString("utf8"));
         rawJsonPayloads.set(request, decoded);
         rawRequestPayloads.set(request, raw);
         if (typeof parsed === "object" && parsed !== null) {
@@ -625,6 +682,14 @@ export class MlflowTrackingServer {
         const workspaces = await this.defaultStore.listWorkspaces();
         for (const workspace of workspaces) await this.nativeAuthStore.seedWorkspaceRoles(workspace.name);
       }
+      this.defaultRuntime.taggedIssueScheduler.start();
+      if (this.workspacesEnabled) {
+        await this.refreshTaggedIssueWorkspaces();
+        this.taggedWorkspaceTimer = setInterval(() => {
+          void this.refreshTaggedIssueWorkspaces().catch((error: unknown) => this.app.log.warn({ err: error }, "Workspace schedule discovery failed."));
+        }, issueSchedulePollMs);
+        this.taggedWorkspaceTimer.unref();
+      }
       await this.refreshTraceArchivalConfig(true);
       this.traceArchivalTimer = setInterval(() => {
         void this.runTraceArchivalTick().catch((error: unknown) => {
@@ -680,6 +745,7 @@ export class MlflowTrackingServer {
             actor: accessToken.name,
             workspaceName: accessToken.workspace_name,
             role: accessToken.role,
+            tokenId: accessToken.token_id,
           };
           this.assertWorkspacePrincipalAccess(request, principal);
           this.requestPrincipals.set(request, principal);
@@ -714,6 +780,8 @@ export class MlflowTrackingServer {
     });
     this.app.addHook("onClose", async () => {
       clearInterval(this.multipartCleanupTimer);
+      if (this.taggedWorkspaceTimer !== undefined) clearInterval(this.taggedWorkspaceTimer);
+      await this.taggedWorkspaceRefresh?.catch(() => undefined);
       if (this.traceArchivalTimer !== undefined) clearInterval(this.traceArchivalTimer);
       await this.traceArchivalCurrentPass?.catch(() => undefined);
       await rm(this.multipartTempRoot, { recursive: true, force: true });
@@ -744,6 +812,18 @@ export class MlflowTrackingServer {
 
   close(): Promise<void> {
     return this.app.close();
+  }
+
+  runOnlineScoringOnce(workspace = "default"): Promise<void> {
+    const runtime = this.workspaceRuntimes.get(workspace);
+    if (runtime === undefined) throw new TypeError(`Workspace '${workspace}' is not open.`);
+    return runtime.onlineScoring.runOnce();
+  }
+
+  runTaggedIssueSchedulesOnce(workspace = "default", now = Date.now()): Promise<void> {
+    const runtime = this.workspaceRuntimes.get(workspace);
+    if (runtime === undefined) throw new TypeError(`Workspace '${workspace}' is not open.`);
+    return runtime.taggedIssueScheduler.runOnce(now);
   }
 
   private async refreshTraceArchivalConfig(force = false): Promise<void> {
@@ -918,6 +998,37 @@ export class MlflowTrackingServer {
         : { allowedSchemes: this.gatewayApiBaseAllowedSchemes }),
     }, store.ready);
     const issueDetection = new MlflowIssueDetectionService(store, this.issueDetector, this.issueDetectionConcurrency);
+    let runtime: MlflowWorkspaceRuntime;
+    const taggedIssueScheduler = new MlflowTaggedIssueScheduler(store, issueDetection, {
+      authorize: (experimentId, raw, schedule, fingerprint) => this.authorizeTaggedIssueSchedule(runtime, experimentId, raw, schedule, fingerprint),
+      detector: async (schedule, settings, userId, authorize) => {
+        if (schedule.model === undefined) {
+          if (this.issueDetector !== defaultMlflowIssueDetector) return this.issueDetector;
+          return await this.createConfiguredIssueDetector(runtime, "openai", "gpt-5-mini", undefined, undefined,
+            settings.categories, settings.instructions, userId, authorize);
+        }
+        const model = schedule.model;
+        const detector = await this.createConfiguredIssueDetector(
+          runtime, "endpointName" in model ? "" : model.provider,
+          "endpointName" in model ? undefined : model.model,
+          "endpointName" in model ? undefined : model.secretId,
+          "endpointName" in model ? model.endpointName : undefined,
+          settings.categories, settings.instructions, userId, authorize,
+        );
+        return (context) => this.workspaceContext.run(runtime, () => detector(context));
+      },
+      reportError: (error) => this.app.log.warn({ err: error }, "Scheduled issue detection failed."),
+    });
+    const onlineScoring = new MlflowOnlineScoringService(
+      store,
+      this.onlineScorers.filter((scorer) => (scorer.workspace ?? "default") === name),
+      (error) => this.app.log.warn({ err: error }, "Online scoring failed."),
+      this.onlineScoringIntervalMs,
+      this.onlineScoringCompletionBufferMs,
+    );
+    const scorerInvocation = new MlflowScorerInvocationService(
+      store, (error) => this.app.log.warn({ err: error }, "Scorer invocation failed."),
+    );
     const promptOptimization = new MlflowPromptOptimizationService(
       store,
       this.promptOptimizer,
@@ -932,16 +1043,17 @@ export class MlflowTrackingServer {
       void webhookDelivery.dispatch("budget_policy.exceeded", event);
     }, name);
     const ready = (async () => {
-      await store.ready;
-      await gateway.ready;
-      await gatewayBudgets.ready;
+      await Promise.all([store.ready, gateway.ready, gatewayBudgets.ready, promptOptimization.ready]);
       await store.failInterruptedIssueDetectionRuns();
     })();
-    return {
+    runtime = {
       name,
       store,
       gateway,
       issueDetection,
+      taggedIssueScheduler,
+      onlineScoring,
+      scorerInvocation,
       promptOptimization,
       webhookDelivery,
       gatewayBudgets,
@@ -950,6 +1062,7 @@ export class MlflowTrackingServer {
       closing: false,
       whenIdle: undefined,
     };
+    return runtime;
   }
 
   private async resolveWorkspaceRuntime(request: FastifyRequest): Promise<MlflowWorkspaceRuntime> {
@@ -1013,12 +1126,26 @@ export class MlflowTrackingServer {
     }
     try {
       await runtime.ready;
+      runtime.taggedIssueScheduler.start();
     } catch (error) {
       this.workspaceRuntimes.delete(workspace.name);
       await this.closeWorkspaceRuntime(runtime).catch(() => undefined);
       throw error;
     }
     return runtime;
+  }
+
+  private refreshTaggedIssueWorkspaces(): Promise<void> {
+    if (this.taggedWorkspaceRefresh !== undefined) return this.taggedWorkspaceRefresh;
+    const task = (async () => {
+      for (const workspace of await this.defaultStore.listWorkspaces()) {
+        if (workspace.name === "default" || this.closingWorkspaceNames.has(workspace.name)) continue;
+        try { await this.getWorkspaceRuntime(workspace); }
+        catch (error) { this.app.log.warn({ err: error, workspace: workspace.name }, "Workspace schedule discovery failed."); }
+      }
+    })().finally(() => { if (this.taggedWorkspaceRefresh === task) this.taggedWorkspaceRefresh = undefined; });
+    this.taggedWorkspaceRefresh = task;
+    return task;
   }
 
   private async pauseWorkspaceRuntime(runtime: MlflowWorkspaceRuntime): Promise<void> {
@@ -1047,8 +1174,11 @@ export class MlflowTrackingServer {
   }
 
   private async closeWorkspaceRuntime(runtime: MlflowWorkspaceRuntime): Promise<void> {
+    await runtime.taggedIssueScheduler.close();
     await Promise.all([
       runtime.issueDetection.close(),
+      runtime.onlineScoring.close(),
+      runtime.scorerInvocation.close(),
       runtime.promptOptimization.close(),
       runtime.webhookDelivery.close(),
     ]);
@@ -1056,8 +1186,11 @@ export class MlflowTrackingServer {
   }
 
   private async destroyWorkspaceRuntime(runtime: MlflowWorkspaceRuntime): Promise<void> {
+    await runtime.taggedIssueScheduler.close();
     await Promise.all([
       runtime.issueDetection.close(),
+      runtime.onlineScoring.close(),
+      runtime.scorerInvocation.close(),
       runtime.promptOptimization.close(),
       runtime.webhookDelivery.close(),
     ]);
@@ -1186,7 +1319,38 @@ export class MlflowTrackingServer {
     const edit: MlflowAuthPermission = "EDIT";
     const manage: MlflowAuthPermission = "MANAGE";
 
+    if (path === "/graphql") return true;
+    if (path === "/api/3.0/mlflow/demo/generate" || path === "/api/3.0/mlflow/demo/delete") {
+      await this.requireNativeAuthPermission(request, principal, "workspace", "*", path.endsWith("/delete") ? manage : "USE");
+      return true;
+    }
+
     if (hasResourcePathPrefix(path, "/api/2.0/mlflow-artifacts")) {
+      if (path.includes("/mpu/upload/")) {
+        const params = request.params as Record<string, string>;
+        const artifact = this.getMultipartSession(requiredPathParameter(params.upload_id, "upload_id")).artifact;
+        if (artifact.kind === "trace") {
+          await this.requireNativeAuthTracePermission(request, principal, artifact.trace.experimentId, edit);
+          return true;
+        }
+      } else if (/\/mpu\/(?:create|complete|abort)\//.test(path)) {
+        const trace = await this.store.findProxiedTraceArtifact((request.params as Record<string, string>)["*"] ?? "", true);
+        if (trace !== undefined) {
+          await this.requireNativeAuthTracePermission(request, principal, trace.experimentId, edit);
+          return true;
+        }
+      }
+      if (path === "/api/2.0/mlflow-artifacts/artifacts" || path.startsWith("/api/2.0/mlflow-artifacts/artifacts/")) {
+        const rawPath = path === "/api/2.0/mlflow-artifacts/artifacts"
+          ? requiredString(queryOf(request), "path")
+          : (request.params as Record<string, string>)["*"] ?? "";
+        const tracePath = rawPath.replace(/^mlflow-artifacts:\//, "");
+        const traceArtifact = await this.store.findProxiedTraceArtifact(tracePath, true);
+        if (traceArtifact !== undefined) {
+          await this.requireNativeAuthTracePermission(request, principal, traceArtifact.experimentId, request.method === "GET" ? read : edit);
+          return true;
+        }
+      }
       let artifact: ResolvedArtifact;
       if (path === "/api/2.0/mlflow-artifacts/artifacts") {
         const artifactUri = requiredString(queryOf(request), "path");
@@ -1196,12 +1360,18 @@ export class MlflowTrackingServer {
         artifact = await this.resolveArtifactPath(wildcard, true);
       } else if (path.includes("/mpu/upload/")) {
         const params = request.params as Record<string, string>;
-        artifact = this.getMultipartSession(requiredPathParameter(params.upload_id, "upload_id")).artifact;
+        const sessionArtifact = this.getMultipartSession(requiredPathParameter(params.upload_id, "upload_id")).artifact;
+        if (sessionArtifact.kind === "trace") throw invalidParameter("Invalid multipart artifact context.");
+        artifact = sessionArtifact;
       } else {
         const wildcard = (request.params as Record<string, string>)["*"] ?? "";
-        artifact = path.includes("/mpu/create/") || path.includes("/mpu/complete/") || path.includes("/mpu/abort/")
-          ? (await this.multipartArtifactContext(wildcard)).artifact
-          : await this.resolveArtifactPath(wildcard);
+        if (path.includes("/mpu/create/") || path.includes("/mpu/complete/") || path.includes("/mpu/abort/")) {
+          const multipartArtifact = (await this.multipartArtifactContext(wildcard)).artifact;
+          if (multipartArtifact.kind === "trace") throw invalidParameter("Invalid multipart artifact context.");
+          artifact = multipartArtifact;
+        } else {
+          artifact = await this.resolveArtifactPath(wildcard);
+        }
       }
       const required = request.method === "GET" || request.method === "HEAD" ? read
         : request.method === "DELETE" ? manage : edit;
@@ -1433,6 +1603,17 @@ export class MlflowTrackingServer {
         if (trace.trace_location.mlflow_experiment.experiment_id !== experimentId) {
           throw invalidParameter("Every trace_id must belong to the requested experiment.");
         }
+      }
+      return true;
+    }
+    if (path === `${issueRoot}/invoke` && request.method === "POST") {
+      await requireIssueDetectionPermissions(requiredString(data, "experiment_id"));
+      const endpoint = optionalString(data, "endpoint_name");
+      const secret = optionalString(data, "secret_id");
+      if (endpoint !== undefined) {
+        await this.requireNativeAuthGatewayEndpoint(request, principal, undefined, endpoint, "USE");
+      } else if (secret !== undefined) {
+        await this.requireNativeAuthPermission(request, principal, "gateway_secret", secret, "USE");
       }
       return true;
     }
@@ -1780,6 +1961,15 @@ export class MlflowTrackingServer {
       return true;
     }
     if (path === "/api/3.0/mlflow/scorers/list") return true;
+    if (path === "/api/3.0/mlflow/scorers/online-configs") return true;
+    if (path === "/api/3.0/mlflow/scorers/online-config") {
+      const scorer = await this.store.getScorer(requiredString(data, "experiment_id"), requiredString(data, "name"));
+      await this.requireNativeAuthPermission(request, principal, "scorer_version", "*", edit, {
+        resourceType: "scorer",
+        resourceId: scorer.scorer_id,
+      });
+      return true;
+    }
     if (path === "/api/3.0/mlflow/scorers/versions") {
       const scorer = await this.store.getScorer(requiredString(data, "experiment_id"), requiredString(data, "name"));
       await this.requireNativeAuthPermission(request, principal, "scorer_version", "*", read, {
@@ -1847,6 +2037,64 @@ export class MlflowTrackingServer {
       return true;
     }
     if (path === "/api/3.0/mlflow/prompt-optimization/jobs/search") return true;
+    const genericJobPath = /^\/api\/3\.0\/mlflow\/jobs\/(cancel\/)?([^/]+)$/.exec(path);
+    if (genericJobPath !== null) {
+      if (genericJobPath[2]!.startsWith("issue_")) {
+        const job = await this.getIssueInvocationJob(genericJobPath[2]!);
+        const permission = request.method === "GET" ? read : edit;
+        await this.requireNativeAuthPermission(request, principal, "run", "*", permission, {
+          resourceType: "experiment", resourceId: job.experimentId,
+        });
+        await this.requireNativeAuthTracePermission(request, principal, job.experimentId, read);
+        return true;
+      }
+      if (genericJobPath[2]!.startsWith("score_")) {
+        const job = await this.scorerInvocation.get(genericJobPath[2]!);
+        const permission = request.method === "GET" ? read : edit;
+        await this.requireNativeAuthPermission(request, principal, "experiment", job.experimentId, permission);
+        await this.requireNativeAuthTracePermission(request, principal, job.experimentId, permission);
+        await this.requireNativeAuthPermission(request, principal, "assessment", "*", permission, {
+          resourceType: "trace", resourceId: "*",
+          container: { resourceType: "experiment", resourceId: job.experimentId },
+        });
+        if (job.runId !== undefined) {
+          await this.requireNativeAuthPermission(request, principal, "run", "*", permission, {
+            resourceType: "experiment", resourceId: job.experimentId,
+          });
+        }
+        return true;
+      }
+      const job = await this.promptOptimization.get(genericJobPath[2]!);
+      await this.requireNativeAuthPromptOptimizationJobPermission(request, principal, job, request.method === "GET" ? read : edit);
+      return true;
+    }
+    if (path === "/api/3.0/mlflow/scorer/invoke" && request.method === "POST") {
+      const experimentId = requiredString(data, "experiment_id");
+      const resolved = await this.resolveScorerInvocation(data);
+      await this.requireNativeAuthPermission(request, principal, "experiment", experimentId, read);
+      await this.requireNativeAuthTracePermission(request, principal, experimentId, read);
+      if (optionalBoolean(data, "log_assessments") === true) {
+        await this.requireNativeAuthPermission(request, principal, "assessment", "*", edit, {
+          resourceType: "trace", resourceId: "*", container: { resourceType: "experiment", resourceId: experimentId },
+        });
+      }
+      await this.requireNativeAuthInvocationDependencies(request, principal, resolved);
+      return true;
+    }
+    if (path === "/api/3.0/mlflow/genai/evaluate/invoke" && request.method === "POST") {
+      const experimentId = requiredString(data, "experiment_id");
+      await this.requireNativeAuthPermission(request, principal, "run", "*", edit, {
+        resourceType: "experiment", resourceId: experimentId,
+      });
+      await this.requireNativeAuthTracePermission(request, principal, experimentId, edit);
+      await this.requireNativeAuthPermission(request, principal, "assessment", "*", edit, {
+        resourceType: "trace", resourceId: "*", container: { resourceType: "experiment", resourceId: experimentId },
+      });
+      for (const resolved of await this.resolveEvaluationScorers(data)) {
+        await this.requireNativeAuthInvocationDependencies(request, principal, resolved);
+      }
+      return true;
+    }
     const promptOptimizationJobPath = /^\/api\/3\.0\/mlflow\/prompt-optimization\/jobs\/([^/]+)(?:\/(.*))?$/.exec(path);
     if (promptOptimizationJobPath !== null) {
       const params = request.params as Record<string, string>;
@@ -1989,6 +2237,10 @@ export class MlflowTrackingServer {
       await this.requireNativeAuthPermission(request, principal, "experiment", requiredString(data, "experiment_id"), edit);
       return true;
     }
+    if (path === "/api/3.0/mlflow/issues/schedule/state" && request.method === "POST") {
+      await this.requireNativeAuthPermission(request, principal, "experiment", requiredString(data, "experiment_id"), edit);
+      return true;
+    }
     if (path === "/api/2.0/mlflow/experiments/delete" || path === "/api/2.0/mlflow/experiments/restore") {
       await this.requireNativeAuthPermission(request, principal, "experiment", requiredString(data, "experiment_id"), manage);
       return true;
@@ -2062,7 +2314,9 @@ export class MlflowTrackingServer {
       );
       return true;
     }
-    if (path === "/ajax-api/2.0/mlflow/metrics/get-history-bulk") {
+    if (path === "/api/2.0/mlflow/metrics/get-history-bulk"
+      || path === "/api/2.0/mlflow/metrics/get-history-bulk-interval"
+      || path === "/api/2.11/mlflow/metrics/get-history-bulk-interval") {
       const runIds = stringArray(data.run_id ?? data.run_ids, "run_id");
       for (const runId of runIds) {
         const run = await this.store.getRun(runId);
@@ -2275,6 +2529,8 @@ export class MlflowTrackingServer {
     manage: MlflowAuthPermission,
   ): Promise<boolean> {
     const root = "/api/3.0/mlflow/gateway";
+    if (["supported-providers", "supported-models", "provider-config", "secrets/config"]
+      .some((suffix) => path === `${root}/${suffix}`)) return true;
     if (path === `${root}/secrets/create`) {
       await this.requireNativeAuthPermission(request, principal, "workspace", "*", "USE");
       await this.requireNativeAuthPermission(request, principal, "gateway_secret", "*", read);
@@ -2472,6 +2728,241 @@ export class MlflowTrackingServer {
       return true;
     }
     return false;
+  }
+
+  private async checkTaggedIssuePrincipal(
+    runtime: MlflowWorkspaceRuntime, principal: unknown, experimentId: string, schedule: TaggedIssueSchedule,
+  ): Promise<void> {
+    if (this.auth === undefined && this.nativeAuthStore === undefined) return;
+    const denied = () => new MlflowServiceError("PERMISSION_DENIED", 403, "The schedule owner cannot use these resources.");
+    if (typeof principal !== "object" || principal === null) throw denied();
+    const actor = principal as Record<string, unknown>;
+    if (actor.kind === "server" && this.auth !== undefined) return;
+    if (actor.kind === "workspace" && typeof actor.tokenId === "string" && actor.workspaceName === runtime.name) {
+      const token = (await this.defaultStore.listWorkspaceAccessTokens(runtime.name)).find((item) => item.token_id === actor.tokenId);
+      if (token !== undefined && token.role !== "viewer") return;
+      throw denied();
+    }
+    if (actor.kind !== "native-user" || typeof actor.username !== "string" || this.nativeAuthStore === undefined) throw denied();
+    const experiment = { resourceType: "experiment", resourceId: experimentId };
+    const requirements: Array<[string, string, MlflowAuthPermission, NativeAuthResourceContainer?]> = [
+      ["experiment", experimentId, "EDIT"], ["run", "*", "EDIT", experiment],
+      ["trace", "*", "READ", experiment],
+      ["assessment", "*", "EDIT", { resourceType: "trace", resourceId: "*", container: experiment }],
+    ];
+    if (schedule.model !== undefined) {
+      if ("endpointName" in schedule.model) {
+        const endpoint = await runtime.gateway.getEndpoint(undefined, schedule.model.endpointName);
+        requirements.push(["gateway_endpoint", endpoint.endpoint_id, "USE"]);
+      } else if (schedule.model.secretId !== undefined) {
+        const secret = await runtime.gateway.getSecret(schedule.model.secretId);
+        requirements.push(["gateway_secret", secret.secret_id, "USE"]);
+      }
+    }
+    for (const [type, id, required, container] of requirements) {
+      const permission = await this.resolveNativeAuthPermission(actor.username, runtime.name, type, id, container, this.workspacesEnabled);
+      if (!authPermissionSatisfies(permission, required)) throw denied();
+    }
+  }
+
+  private async authorizeTaggedIssueSchedule(
+    runtime: MlflowWorkspaceRuntime, experimentId: string, raw: string, schedule: TaggedIssueSchedule, expectedFingerprint: string,
+  ): Promise<string | undefined> {
+    if (runtime.closing) throw new MlflowServiceError("INVALID_STATE", 409, "The workspace is being updated.");
+    const experiment = await runtime.store.getExperiment(experimentId);
+    const fingerprint = issueScheduleFingerprint(raw, experimentTag(experiment, issueScheduleFilterTag),
+      experimentTag(experiment, issueSchedulePrioritiesTag));
+    if (experiment.lifecycle_stage !== "active" || experimentTag(experiment, issueScheduleTag) !== raw || fingerprint !== expectedFingerprint) {
+      throw new MlflowServiceError("INVALID_STATE", 409, "The issue schedule has changed.");
+    }
+    if (this.auth === undefined && this.nativeAuthStore === undefined) return undefined;
+    const stored = await runtime.store.getIssueScheduleAuthorization(experimentId, fingerprint);
+    let principal: unknown;
+    try { principal = stored === undefined ? undefined : JSON.parse(stored); } catch { principal = undefined; }
+    await this.checkTaggedIssuePrincipal(runtime, principal, experimentId, schedule);
+    const actor = principal as { kind?: unknown; username?: unknown };
+    return actor.kind === "native-user" && typeof actor.username === "string" ? actor.username : undefined;
+  }
+
+  private async recordTaggedIssueScheduleAuthorization(
+    request: FastifyRequest, experimentId: string, raw: string, schedule: TaggedIssueSchedule,
+    change?: { key: string; value?: string },
+  ): Promise<void> {
+    if (this.auth === undefined && this.nativeAuthStore === undefined) return;
+    const runtime = this.workspaceContext.getStore() ?? this.defaultRuntime;
+    const principal = this.requestPrincipals.get(request);
+    await this.checkTaggedIssuePrincipal(runtime, principal, experimentId, schedule);
+    const experiment = await runtime.store.getExperiment(experimentId);
+    const filters = change?.key === issueScheduleFilterTag ? change.value : experimentTag(experiment, issueScheduleFilterTag);
+    const priorities = change?.key === issueSchedulePrioritiesTag ? change.value : experimentTag(experiment, issueSchedulePrioritiesTag);
+    const saved = principal?.kind === "native-user" ? { kind: principal.kind, username: principal.username }
+      : principal?.kind === "workspace" ? { kind: principal.kind, tokenId: principal.tokenId, workspaceName: principal.workspaceName }
+      : { kind: "server" };
+    await runtime.store.setIssueScheduleAuthorization(experimentId, issueScheduleFingerprint(raw, filters, priorities), JSON.stringify(saved));
+  }
+
+  private async authorizeIssueScheduleTagChange(
+    request: FastifyRequest, experimentId: string, key: string, value?: string,
+  ): Promise<void> {
+    if (this.auth === undefined && this.nativeAuthStore === undefined) return;
+    if (key === issueScheduleStateTag || key === issueCheckpointTag) {
+      const principal = this.requestPrincipals.get(request);
+      if (principal?.kind === "native-user" && !principal.isAdmin || principal?.kind === "workspace" && principal.role !== "admin") {
+        throw new MlflowServiceError("PERMISSION_DENIED", 403, "Schedule state is managed by the server.");
+      }
+      return;
+    }
+    if (![issueScheduleTag, issueScheduleFilterTag, issueSchedulePrioritiesTag].includes(key)) return;
+    const runtime = this.workspaceContext.getStore() ?? this.defaultRuntime;
+    const experiment = await runtime.store.getExperiment(experimentId);
+    const raw = key === issueScheduleTag ? value : experimentTag(experiment, issueScheduleTag);
+    const schedule = parseTaggedIssueSchedule(raw);
+    if (raw !== undefined && schedule !== undefined) {
+      await this.recordTaggedIssueScheduleAuthorization(request, experimentId, raw, schedule, { key, ...(value === undefined ? {} : { value }) });
+    }
+  }
+
+  private async createConfiguredIssueDetector(
+    runtime: MlflowWorkspaceRuntime, provider: string, model: string | undefined, secret: string | undefined,
+    endpoint: string | undefined, categories: string[], instructions?: string, userId?: string,
+    authorize?: () => Promise<string | undefined>,
+  ): Promise<MlflowIssueDetector> {
+    if (endpoint) await runtime.gateway.resolveEndpointReference(endpoint);
+    const direct = endpoint ? undefined : await runtime.gateway.resolveDirectProvider(provider, model!, secret);
+    const detector = createMlflowGatewayIssueDetector({
+      categories, ...(instructions === undefined ? {} : { instructions }),
+      client: {
+        invokeGateway: async <T = unknown>(_name: string, payload: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<T> => {
+          const currentUserId = authorize === undefined ? userId : await authorize();
+          if (endpoint) {
+            return await this.workspaceContext.run(runtime, () => this.invokeGatewayGuardrailEndpoint(endpoint, payload,
+              currentUserId === undefined ? {} : { "x-mlflow-user": currentUserId }, new Set(), options?.signal)) as T;
+          }
+          const response = await invokeMlflowGateway(direct!, { kind: "chat", style: "mlflow", payload, headers: {} }, {
+            allowPrivateTargets: this.allowPrivateGatewayTargets, allowedSchemes: this.gatewayApiBaseAllowedSchemes,
+            ...(options?.signal === undefined ? {} : { signal: options.signal }),
+          });
+          const bytes = await readGatewayBody(response.body, 32 * 1024 * 1024);
+          if (response.statusCode >= 400) throw new MlflowServiceError("INTERNAL_ERROR", 502, "The issue detection provider request failed.");
+          return JSON.parse(bytes.toString("utf8")) as T;
+        },
+      },
+    });
+    return async (context) => {
+      const findings = new Map<string, MlflowIssueFinding>();
+      for (let offset = 0; offset < context.traces.length; offset += 100) {
+        if (context.signal.aborted) break;
+        const batch = await detector({ ...context, traces: context.traces.slice(offset, offset + 100) });
+        for (const finding of batch) {
+          const key = finding.existingIssueId ?? finding.name;
+          const previous = findings.get(key);
+          if (previous === undefined) findings.set(key, finding);
+          else previous.traceIds = [...new Set([...previous.traceIds, ...finding.traceIds])];
+        }
+      }
+      return [...findings.values()].slice(0, 100);
+    };
+  }
+
+  private async getIssueInvocationJob(id: string): Promise<{ experimentId: string; runId: string; job: MlflowJob }> {
+    const runId = id.slice("issue_".length);
+    const detection = await this.issueDetection.get(runId);
+    const run = await this.store.getRun(runId);
+    const tags = new Map(run.data.tags.map((tag) => [tag.key, tag.value]));
+    if (tags.get("mlflow.issueDetection.jobId") !== id) throw missingResource("Job", id);
+    const statuses = { running: "RUNNING", succeeded: "SUCCEEDED", failed: "FAILED", canceled: "CANCELED" } as const;
+    const count = (key: string): number => Number(tags.get(key) ?? 0) || 0;
+    const total = count("total_traces");
+    const analyzed = count("total_traces_analyzed");
+    return { experimentId: detection.experiment_id, runId, job: {
+      status: statuses[detection.status],
+      result: detection.status === "succeeded" ? {
+        summary: `Detected ${count("issue_count")} issues across ${analyzed} traces.`,
+        issues: count("issue_count"), new_issue_count: count("new_issue_count"),
+        total_traces_analyzed: analyzed, total_cost_usd: null,
+      } : null,
+      error_message: detection.error_message ?? null, status_details: null, status_message: null,
+      progress: { completed: analyzed, total, unit: "traces" }, progress_updated_at: detection.end_time ?? detection.start_time,
+    } };
+  }
+
+  private async resolveScorerInvocation(data: Record<string, unknown>): Promise<ResolvedScorerInvocation> {
+    const experimentId = requiredString(data, "experiment_id");
+    const serialized = requiredString(data, "serialized_scorer");
+    if (serialized.length > 1_000_000) throw invalidParameter("The serialized scorer is too large.");
+    let payload: Record<string, unknown>;
+    try {
+      payload = record(JSON.parse(serialized) as unknown, "The serialized scorer must be a JSON object.");
+    } catch {
+      throw invalidParameter("The serialized scorer must be a JSON object.");
+    }
+    const name = optionalString(data, "scorer_name");
+    const hasVersion = data.scorer_version !== undefined && data.scorer_version !== null;
+    if ((name !== undefined) !== hasVersion) throw invalidParameter("scorer_name and scorer_version must be specified together.");
+    if (name !== undefined) {
+      const version = requiredPositiveInteger(data.scorer_version, "scorer_version");
+      const scorer = await this.store.getScorer(experimentId, name, version);
+      if (scorer.scorer_name !== name) throw missingResource("Scorer", name);
+      return { scorer, configured: this.onlineScoring.getScorer(experimentId, name) };
+    }
+    const scorerName = requiredString(payload, "name");
+    return {
+      scorer: { experiment_id: experimentId, scorer_name: scorerName, scorer_version: 0,
+        serialized_scorer: serialized, creation_time: 0, scorer_id: "inline" },
+      configured: undefined,
+    };
+  }
+
+  private async resolveEvaluationScorers(data: Record<string, unknown>): Promise<ResolvedScorerInvocation[]> {
+    const experimentId = requiredString(data, "experiment_id");
+    const serialized = stringArray(data.serialized_scorers, "serialized_scorers");
+    if (serialized.length === 0 || serialized.length > 100) {
+      throw invalidParameter("serialized_scorers must contain between 1 and 100 scorers.");
+    }
+    const versions = data.scorer_versions == null ? serialized.map(() => null) : data.scorer_versions;
+    if (!Array.isArray(versions) || versions.length !== serialized.length) {
+      throw invalidParameter("scorer_versions must have the same length as serialized_scorers.");
+    }
+    const resolved: ResolvedScorerInvocation[] = [];
+    const names = new Set<string>();
+    for (const [index, value] of serialized.entries()) {
+      const version: unknown = versions[index];
+      let name: string | undefined;
+      if (version !== null) {
+        if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
+          throw invalidParameter("Each scorer version must be a positive integer or null.");
+        }
+        try {
+          name = requiredString(record(JSON.parse(value) as unknown, "Invalid serialized scorer."), "name");
+        } catch {
+          throw invalidParameter("A registered scorer must contain a valid name.");
+        }
+      }
+      const item = await this.resolveScorerInvocation({
+        experiment_id: experimentId, serialized_scorer: value,
+        ...(name === undefined ? {} : { scorer_name: name, scorer_version: version }),
+      });
+      if (names.has(item.scorer.scorer_name)) throw invalidParameter("Scorer names must be unique within an evaluation.");
+      names.add(item.scorer.scorer_name);
+      resolved.push(item);
+    }
+    return resolved;
+  }
+
+  private async requireNativeAuthInvocationDependencies(
+    request: FastifyRequest,
+    principal: Extract<MlflowRequestPrincipal, { kind: "native-user" }>,
+    resolved: ResolvedScorerInvocation,
+  ): Promise<void> {
+    if (resolved.scorer.scorer_id !== "inline") {
+      await this.requireNativeAuthPermission(request, principal, "scorer_version", "*", "READ", {
+        resourceType: "scorer", resourceId: resolved.scorer.scorer_id,
+      });
+    }
+    if (resolved.configured === undefined) {
+      const judge = parseGatewayInstructionJudge(resolved.scorer, undefined, "evaluation");
+      await this.requireNativeAuthGatewayEndpoint(request, principal, undefined, gatewayJudgeEndpointName(judge.model), "USE");
+    }
   }
 
   private async requireNativeAuthPermission(
@@ -3425,6 +3916,7 @@ export class MlflowTrackingServer {
     payload: Record<string, unknown>,
     headers: MlflowGatewayInvocation["headers"],
     callStack: Set<string> = new Set(),
+    signal?: AbortSignal,
   ): Promise<unknown> {
     const endpoint = await this.gateway.resolveEndpointReference(endpointReference);
     if (callStack.has(endpoint.endpoint.endpoint_id)) {
@@ -3437,7 +3929,7 @@ export class MlflowTrackingServer {
     const guardrails = await this.gateway.listEndpointGuardrails(endpoint.endpoint.endpoint_id);
     let invocation: MlflowGatewayInvocation = {
       kind: "chat",
-      style: "openai",
+      style: "mlflow",
       payload: { ...payload, stream: false },
       headers,
     };
@@ -3448,7 +3940,7 @@ export class MlflowTrackingServer {
           guardrails,
           "BEFORE",
           { inputs },
-          async (nextEndpoint, nextPayload) => await this.invokeGatewayGuardrailEndpoint(nextEndpoint, nextPayload, headers, nestedCallStack),
+          async (nextEndpoint, nextPayload) => await this.invokeGatewayGuardrailEndpoint(nextEndpoint, nextPayload, headers, nestedCallStack, signal),
         );
         invocation = { ...invocation, payload: sanitized };
       }
@@ -3462,6 +3954,7 @@ export class MlflowTrackingServer {
     let result: MlflowGatewayProviderResponse;
     try {
       result = await invokeMlflowGateway(endpoint, invocation, {
+        ...(signal === undefined ? {} : { signal }),
         allowPrivateTargets: this.allowPrivateGatewayTargets,
         allowedSchemes: this.gatewayApiBaseAllowedSchemes,
         beforeAttempt: async (model) => this.gatewayBudgets.assertRequestAllowed(
@@ -3521,7 +4014,7 @@ export class MlflowTrackingServer {
           guardrails,
           "AFTER",
           { inputs: invocation.payload, outputs },
-          async (nextEndpoint, nextPayload) => await this.invokeGatewayGuardrailEndpoint(nextEndpoint, nextPayload, headers, nestedCallStack),
+          async (nextEndpoint, nextPayload) => await this.invokeGatewayGuardrailEndpoint(nextEndpoint, nextPayload, headers, nestedCallStack, signal),
         );
         response = Buffer.from(JSON.stringify(sanitized), "utf8");
       } catch (error) {
@@ -3549,6 +4042,10 @@ export class MlflowTrackingServer {
     const app = this.app;
     const store = this.workspaceProxy(this.defaultStore, () => this.store);
     const gateway = this.workspaceProxy(this.defaultRuntime.gateway, () => this.gateway);
+    app.post("/api/3.0/mlflow/demo/generate", async (request) => handleMlflowDemo(request, app, "generate"));
+    app.post("/api/3.0/mlflow/demo/delete", async (request) => handleMlflowDemo(request, app, "delete"));
+    app.get("/graphql", async (request) => executeMlflowGraphql(request, app));
+    app.post("/graphql", async (request) => executeMlflowGraphql(request, app));
     const onArchiveCleanupFailure = (traceId: string, error: unknown): void => {
       this.app.log.warn({ err: error, traceId }, "Archived trace payload cleanup failed; trace metadata was retained.");
     };
@@ -3992,6 +4489,17 @@ export class MlflowTrackingServer {
       );
       return {};
     });
+
+    app.get("/api/3.0/mlflow/gateway/supported-providers", async () => ({ providers: listGatewayProviders() }));
+    app.get("/api/3.0/mlflow/gateway/supported-models", async (request) => ({
+      models: await listGatewayModels(optionalString(queryOf(request), "provider")),
+    }));
+    app.get("/api/3.0/mlflow/gateway/provider-config", async (request) =>
+      gatewayProviderConfig(optionalString(queryOf(request), "provider")));
+    app.get("/api/3.0/mlflow/gateway/secrets/config", async () => ({
+      secrets_available: true,
+      using_default_passphrase: false,
+    }));
 
     app.post("/api/3.0/mlflow/gateway/secrets/create", async (request) => {
       const body = bodyOf(request);
@@ -4731,7 +5239,7 @@ export class MlflowTrackingServer {
       const query = queryOf(request);
       const trace = await store.getTrace(requiredString(query, "trace_id"), { allowPartial: optionalBoolean(query, "allow_partial") ?? false });
       const [traceInfo] = await this.filterNativeAuthTraceAssessments(request, [trace.trace_info]);
-      return { trace: { ...trace, trace_info: traceInfo! } };
+      return { trace: encodeTraceForRest({ ...trace, trace_info: traceInfo! }) };
     });
     app.get("/api/3.0/mlflow/traces/batchGet", async (request) => {
       const query = queryOf(request);
@@ -4750,7 +5258,7 @@ export class MlflowTrackingServer {
       );
       const visibleTraceInfos = await this.filterNativeAuthTraceAssessments(request, visibleTraces.map((trace) => trace.trace_info));
       return {
-        traces: visibleTraces.map((trace, index) => ({ ...trace, trace_info: visibleTraceInfos[index]! })),
+        traces: visibleTraces.map((trace, index) => encodeTraceForRest({ ...trace, trace_info: visibleTraceInfos[index]! })),
       };
     });
     app.post("/api/3.0/mlflow/traces/batchGetInfos", async (request) => {
@@ -4969,6 +5477,45 @@ export class MlflowTrackingServer {
         ...result,
         issues: await this.filterNativeAuthIssueRunReferences(request, visibleIssues),
       };
+    });
+    app.post("/api/3.0/mlflow/issues/schedule/state", async (request) => {
+      const experimentId = requiredString(bodyOf(request), "experiment_id");
+      const runtime = this.workspaceContext.getStore() ?? this.defaultRuntime;
+      const experiment = await runtime.store.getExperiment(experimentId);
+      const raw = experimentTag(experiment, issueScheduleTag);
+      const schedule = parseTaggedIssueSchedule(raw, experimentTag(experiment, issueScheduleFilterTag));
+      if (raw !== undefined && schedule !== undefined) {
+        await this.recordTaggedIssueScheduleAuthorization(request, experimentId, raw, schedule);
+      }
+      return { next_fire_time_ms: await runtime.taggedIssueScheduler.sync(experimentId) };
+    });
+    app.post("/api/3.0/mlflow/issues/invoke", async (request) => {
+      const body = bodyOf(request);
+      const experimentId = requiredString(body, "experiment_id");
+      const traceIds = [...new Set(stringArray(body.trace_ids, "trace_ids"))];
+      if (traceIds.length === 0 || traceIds.length > 500 || traceIds.some((id) => id.trim().length === 0)) {
+        throw invalidParameter("trace_ids must contain between 1 and 500 nonempty strings.");
+      }
+      const categories = stringArray(body.categories, "categories");
+      if (categories.length > 100 || categories.join(",").length > 8000 || categories.some((item) => item.trim().length === 0 || item.length > 100)) {
+        throw invalidParameter("categories must contain at most 100 nonempty strings of up to 100 characters.");
+      }
+      const instructions = optionalString(body, "instructions");
+      if (instructions !== undefined && instructions.length > 10_000) throw invalidParameter("instructions must contain at most 10000 characters.");
+      const provider = requiredString(body, "provider").toLowerCase();
+      const endpoint = optionalString(body, "endpoint_name");
+      const model = optionalString(body, "model");
+      const secret = optionalString(body, "secret_id");
+      if (!endpoint && !model) throw invalidParameter("Provide endpoint_name or both provider and model.");
+      const principal = this.requestPrincipals.get(request);
+      const userId = principal?.kind === "native-user" ? principal.username : gatewayUserId(request.headers);
+      const runtime = this.workspaceContext.getStore() ?? this.defaultRuntime;
+      const batchedDetector = await this.createConfiguredIssueDetector(runtime, provider, model, secret, endpoint,
+        categories, instructions, userId);
+      const run = await this.issueDetection.start({
+        experimentId, traceIds, model: endpoint ? "gateway:/" + endpoint : provider + ":/" + model,
+      }, batchedDetector, categories);
+      return { job_id: "issue_" + run.run_id, run_id: run.run_id };
     });
     app.post("/api/3.0/mlflow/issues/detect", async (request) => {
       const body = bodyOf(request);
@@ -5340,12 +5887,19 @@ export class MlflowTrackingServer {
     });
     app.post("/api/2.0/mlflow/experiments/set-experiment-tag", async (request) => {
       const body = bodyOf(request);
-      await store.setExperimentTag(requiredString(body, "experiment_id"), requiredString(body, "key"), requiredString(body, "value", true));
+      const experimentId = requiredString(body, "experiment_id");
+      const key = requiredString(body, "key");
+      const value = requiredString(body, "value", true);
+      await this.authorizeIssueScheduleTagChange(request, experimentId, key, value);
+      await store.setExperimentTag(experimentId, key, value);
       return {};
     });
     app.post("/api/2.0/mlflow/experiments/delete-experiment-tag", async (request) => {
       const body = bodyOf(request);
-      await store.deleteExperimentTag(requiredString(body, "experiment_id"), requiredString(body, "key"));
+      const experimentId = requiredString(body, "experiment_id");
+      const key = requiredString(body, "key");
+      await this.authorizeIssueScheduleTagChange(request, experimentId, key);
+      await store.deleteExperimentTag(experimentId, key);
       return {};
     });
 
@@ -5479,8 +6033,7 @@ export class MlflowTrackingServer {
     });
     const getBulkMetricHistory = async (request: FastifyRequest): Promise<{ metrics: Metric[] }> => {
       const query = queryOf(request);
-      const maxResults = optionalInteger(query, "max_results");
-      if (maxResults === undefined) throw invalidParameter("'max_results' is required.");
+      const maxResults = optionalInteger(query, "max_results") ?? 2500;
       const options: { maxResults: number; startStep?: number; endStep?: number } = { maxResults };
       const startStep = optionalInteger(query, "start_step");
       const endStep = optionalInteger(query, "end_step");
@@ -5495,6 +6048,7 @@ export class MlflowTrackingServer {
       };
     };
     app.get("/ajax-api/2.0/mlflow/metrics/get-history-bulk-interval", getBulkMetricHistory);
+    app.get("/api/2.0/mlflow/metrics/get-history-bulk-interval", getBulkMetricHistory);
     app.get("/api/2.11/mlflow/metrics/get-history-bulk-interval", getBulkMetricHistory);
     app.get("/api/2.0/mlflow/artifacts/list", async (request) => {
       const query = queryOf(request);
@@ -5620,6 +6174,11 @@ export class MlflowTrackingServer {
       const artifactPath = path.startsWith("mlflow-artifacts:/")
         ? path.slice("mlflow-artifacts:/".length)
         : path;
+      const traceArtifact = await store.findProxiedTraceArtifact(artifactPath, true);
+      if (traceArtifact !== undefined) {
+        const files = await store.listProxiedTraceArtifacts(traceArtifact);
+        return { files: files.map((file) => ({ ...file, path: file.path.slice(file.path.lastIndexOf("/") + 1) })) };
+      }
       const artifact = await this.resolveArtifactPath(artifactPath, true);
       const pageToken = optionalString(query, "page_token");
       const page = artifact.kind === "skill"
@@ -5628,19 +6187,73 @@ export class MlflowTrackingServer {
           ? await store.listArtifacts(artifact.runId, artifact.artifactPath, pageToken)
           : await store.listLoggedModelArtifacts(artifact.modelId, artifact.artifactPath, pageToken);
       return {
-        files: page.files,
+        files: page.files.map((file) => ({ ...file, path: file.path.slice(file.path.lastIndexOf("/") + 1) })),
         ...(page.next_page_token === undefined ? {} : { next_page_token: page.next_page_token }),
       };
     });
-    app.route({
-      method: ["GET", "PUT", "DELETE"],
-      url: "/api/2.0/mlflow-artifacts/artifacts/*",
-      handler: async (request, reply) => this.handleArtifactRequest(request, reply),
+    app.register(async (artifactApp) => {
+      artifactApp.removeAllContentTypeParsers();
+      artifactApp.addContentTypeParser("*", (_request, payload, done) => done(null, payload));
+      artifactApp.route({
+        method: ["GET", "PUT", "DELETE"],
+        url: "/api/2.0/mlflow-artifacts/artifacts/*",
+        handler: async (request, reply) => this.handleArtifactRequest(request, reply),
+      });
+      artifactApp.put("/api/2.0/mlflow-artifacts/mpu/upload/:upload_id/:part_number", async (request, reply) =>
+        this.uploadMultipartPart(request, reply));
     });
     app.post("/api/2.0/mlflow-artifacts/mpu/create/*", async (request, reply) => this.createMultipartUpload(request, reply));
     app.post("/api/2.0/mlflow-artifacts/mpu/complete/*", async (request, reply) => this.completeMultipartUpload(request, reply));
     app.post("/api/2.0/mlflow-artifacts/mpu/abort/*", async (request, reply) => this.abortMultipartUpload(request, reply));
-    app.put("/api/2.0/mlflow-artifacts/mpu/upload/:upload_id/:part_number", async (request, reply) => this.uploadMultipartPart(request, reply));
+
+    app.post("/api/3.0/mlflow/genai/evaluate/invoke", async (request) => {
+      const body = bodyOf(request);
+      const experimentId = requiredString(body, "experiment_id");
+      const traceIds = [...new Set(stringArray(body.trace_ids, "trace_ids"))];
+      if (traceIds.length === 0 || traceIds.length > 500 || traceIds.some((id) => id.trim().length === 0)) {
+        throw invalidParameter("trace_ids must contain between 1 and 500 nonempty strings.");
+      }
+      const resolved = await this.resolveEvaluationScorers(body);
+      const principal = this.requestPrincipals.get(request);
+      const userId = principal?.kind === "native-user" ? principal.username : gatewayUserId(request.headers);
+      const plans = resolved.map((item) => createInvocationPlan(item.scorer, item.configured, async (endpoint, payload, signal) =>
+        await this.invokeGatewayGuardrailEndpoint(endpoint, payload, userId === undefined ? {} : { "x-mlflow-user": userId }, new Set(), signal)));
+      const result = await this.scorerInvocation.submitEvaluation(experimentId, traceIds, plans, userId);
+      return { job_id: result.jobId, run_id: result.runId };
+    });
+    app.post("/api/3.0/mlflow/scorer/invoke", async (request) => {
+      const body = bodyOf(request);
+      const experimentId = requiredString(body, "experiment_id");
+      const traceIds = [...new Set(stringArray(body.trace_ids, "trace_ids"))];
+      if (traceIds.length === 0 || traceIds.length > 500 || traceIds.some((id) => id.trim().length === 0)) {
+        throw invalidParameter("trace_ids must contain between 1 and 500 nonempty strings.");
+      }
+      const resolved = await this.resolveScorerInvocation(body);
+      const principal = this.requestPrincipals.get(request);
+      const userId = principal?.kind === "native-user" ? principal.username : gatewayUserId(request.headers);
+      const plan = createInvocationPlan(resolved.scorer, resolved.configured, async (endpoint, payload, signal) =>
+        await this.invokeGatewayGuardrailEndpoint(endpoint, payload, userId === undefined ? {} : { "x-mlflow-user": userId }, new Set(), signal));
+      const ids = await this.scorerInvocation.submit(experimentId, traceIds, plan, optionalBoolean(body, "log_assessments") ?? false);
+      return { jobs: ids.map((job_id, index) => ({ job_id, trace_ids: traceIds.slice(index * 100, (index + 1) * 100) })) };
+    });
+    app.put("/api/3.0/mlflow/scorers/online-config", async (request) => {
+      const body = bodyOf(request);
+      const experimentId = requiredString(body, "experiment_id");
+      const name = requiredString(body, "name");
+      return { config: await store.upsertOnlineScoringConfig(
+        experimentId, name, requiredNumber(body, "sample_rate"), optionalString(body, "filter_string"),
+        this.onlineScoring.hasScorer(experimentId, name),
+      ) };
+    });
+    app.get("/api/3.0/mlflow/scorers/online-configs", async (request) => {
+      const query = queryOf(request);
+      const configs = await store.getOnlineScoringConfigs(stringArray(query.scorer_ids, "scorer_ids", true));
+      const visible = await this.filterNativeAuthResources(request, configs, "scorer", (config) => config.scorer_id);
+      return { configs: await this.filterNativeAuthResources(
+        request, visible, "scorer_version", () => "*",
+        (config) => ({ resourceType: "scorer", resourceId: config.scorer_id }),
+      ) };
+    });
 
     app.post("/api/3.0/mlflow/scorers/register", async (request) => {
       const body = bodyOf(request);
@@ -5833,6 +6446,28 @@ export class MlflowTrackingServer {
       };
       const job = await this.promptOptimization.create(options);
       return { job: (await this.filterNativeAuthPromptOptimizationJobRunReferences(request, [job]))[0]! };
+    });
+    app.get("/api/3.0/mlflow/jobs/:job_id", async (request) => {
+      const params = request.params as Record<string, string>;
+      const id = requiredPathParameter(params.job_id, "job_id");
+      if (id.startsWith("issue_")) return (await this.getIssueInvocationJob(id)).job;
+      if (id.startsWith("score_")) return (await this.scorerInvocation.get(id)).job;
+      const job = await this.promptOptimization.get(id);
+      const visible = (await this.filterNativeAuthPromptOptimizationJobRunReferences(request, [job]))[0]!;
+      return promptOptimizationJobStatus(visible);
+    });
+    app.patch("/api/3.0/mlflow/jobs/cancel/:job_id", async (request) => {
+      const params = request.params as Record<string, string>;
+      const id = requiredPathParameter(params.job_id, "job_id");
+      if (id.startsWith("issue_")) {
+        const job = await this.getIssueInvocationJob(id);
+        await this.issueDetection.cancel(job.runId);
+        return (await this.getIssueInvocationJob(id)).job;
+      }
+      if (id.startsWith("score_")) return await this.scorerInvocation.cancel(id);
+      const job = await this.promptOptimization.cancel(id);
+      const visible = (await this.filterNativeAuthPromptOptimizationJobRunReferences(request, [job]))[0]!;
+      return promptOptimizationJobStatus(visible);
     });
     app.get("/api/3.0/mlflow/prompt-optimization/jobs/:job_id", async (request) => {
       const params = request.params as Record<string, string>;
@@ -6507,7 +7142,7 @@ export class MlflowTrackingServer {
       return { registered_model: (await this.filterNativeAuthRegisteredModels(request, [model]))[0]! };
     });
     app.delete("/api/2.0/mlflow/registered-models/delete", async (request) => {
-      await store.deleteRegisteredModel(requiredString(queryOf(request), "name"));
+      await store.deleteRegisteredModel(requiredString(deleteParameters(request), "name"));
       return {};
     });
     app.post("/api/2.0/mlflow/registered-models/set-tag", async (request) => {
@@ -6516,7 +7151,7 @@ export class MlflowTrackingServer {
       return {};
     });
     app.delete("/api/2.0/mlflow/registered-models/delete-tag", async (request) => {
-      const query = queryOf(request);
+      const query = deleteParameters(request);
       await store.deleteRegisteredModelTag(requiredString(query, "name"), requiredString(query, "key"));
       return {};
     });
@@ -6543,7 +7178,7 @@ export class MlflowTrackingServer {
       return { model_version: modelVersion };
     });
     app.delete("/api/2.0/mlflow/registered-models/alias", async (request) => {
-      const query = queryOf(request);
+      const query = deleteParameters(request);
       const name = requiredString(query, "name");
       const alias = requiredString(query, "alias");
       await store.deleteRegisteredModelAlias(name, alias);
@@ -6632,11 +7267,11 @@ export class MlflowTrackingServer {
     app.post("/api/2.0/mlflow/model-versions/transition-stage", async (request) => {
       const body = bodyOf(request);
       return { model_version: await store.transitionModelVersionStage(
-        requiredString(body, "name"), requiredString(body, "version"), requiredString(body, "stage"), requiredBoolean(body, "archive_existing_versions"),
+        requiredString(body, "name"), requiredString(body, "version"), requiredString(body, "stage"), optionalBoolean(body, "archive_existing_versions") ?? false,
       ) };
     });
     app.delete("/api/2.0/mlflow/model-versions/delete", async (request) => {
-      const query = queryOf(request);
+      const query = deleteParameters(request);
       await store.deleteModelVersion(requiredString(query, "name"), requiredString(query, "version"));
       return {};
     });
@@ -6651,7 +7286,7 @@ export class MlflowTrackingServer {
       return {};
     });
     app.delete("/api/2.0/mlflow/model-versions/delete-tag", async (request) => {
-      const query = queryOf(request);
+      const query = deleteParameters(request);
       const name = requiredString(query, "name");
       const version = requiredString(query, "version");
       const key = requiredString(query, "key");
@@ -6749,6 +7384,18 @@ export class MlflowTrackingServer {
 
   private async handleArtifactRequest(request: FastifyRequest, reply: FastifyReply): Promise<unknown> {
     const wildcard = (request.params as Record<string, string>)["*"] ?? "";
+    const traceArtifact = await this.store.findProxiedTraceArtifact(wildcard);
+    if (traceArtifact !== undefined) {
+      if (request.method === "GET") {
+        return reply.type("application/octet-stream").send(await this.store.openProxiedTraceArtifact(traceArtifact));
+      }
+      if (request.method === "PUT") {
+        await this.store.writeProxiedTraceArtifactStream(traceArtifact, artifactUploadStream(request, this.bodyLimit));
+      } else {
+        await this.store.deleteProxiedTraceArtifact(traceArtifact);
+      }
+      return reply.send({});
+    }
     const artifact = await this.resolveArtifactPath(wildcard);
     const { artifactPath } = artifact;
     if (request.method === "GET") {
@@ -6761,9 +7408,9 @@ export class MlflowTrackingServer {
     }
     if (request.method === "PUT") {
       if (artifact.kind === "skill") throw new MlflowServiceError("PERMISSION_DENIED", 403, "Uploaded Skill content is immutable.");
-      const bytes = rawJsonPayloads.get(request) ?? bodyToBytes(request.body);
-      if (artifact.kind === "run") await this.store.writeArtifact(artifact.runId, artifactPath, bytes);
-      else await this.store.writeLoggedModelArtifact(artifact.modelId, artifactPath, bytes);
+      const stream = artifactUploadStream(request, this.bodyLimit);
+      if (artifact.kind === "run") await this.store.writeArtifactStream(artifact.runId, artifactPath, stream);
+      else await this.store.writeLoggedModelArtifactStream(artifact.modelId, artifactPath, stream);
       return reply.send({});
     }
     if (artifact.kind === "skill") throw new MlflowServiceError("PERMISSION_DENIED", 403, "Uploaded Skill content is immutable.");
@@ -6840,10 +7487,15 @@ export class MlflowTrackingServer {
       expiresAt: Date.now() + multipartUploadLifetimeMs,
     };
     this.multipartUploads.set(uploadId, session);
+    const headers: Record<string, string> = { "content-type": "application/octet-stream" };
+    if (typeof request.headers.authorization === "string") headers.authorization = request.headers.authorization;
+    if (typeof request.headers["x-mlflow-workspace"] === "string") {
+      headers["x-mlflow-workspace"] = request.headers["x-mlflow-workspace"];
+    }
     const credentials = Array.from({ length: partCount }, (_, index) => ({
       url: partUrls[index]!,
       part_number: index + 1,
-      headers: [{ key: "content-type", value: "application/octet-stream" }],
+      headers,
     }));
     return reply.send({ upload_id: uploadId, credentials });
   }
@@ -6856,17 +7508,24 @@ export class MlflowTrackingServer {
     if (!Number.isSafeInteger(partNumber) || partNumber < 1) throw invalidParameter("'part_number' must be a positive integer.");
     const session = this.getMultipartSession(uploadId);
     if (partNumber > session.partCount) throw invalidParameter("'part_number' exceeds the multipart upload part count.");
-    const bytes = bodyToBytes(request.body);
-    const etag = `"${createHash("md5").update(bytes).digest("hex")}"`;
+    const source = artifactUploadStream(request, this.bodyLimit);
+    const hash = createHash("md5");
+    const checksum = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        hash.update(chunk);
+        callback(null, chunk);
+      },
+    });
     const partPath = join(session.directory, `${partNumber}.part`);
     const temporaryPartPath = `${partPath}.${randomUUID()}.tmp`;
     try {
-      await writeFile(temporaryPartPath, bytes, { flag: "wx" });
+      await pipeline(source, checksum, createWriteStream(temporaryPartPath, { flags: "wx" }));
       await rename(temporaryPartPath, partPath);
     } catch (error) {
       await rm(temporaryPartPath, { force: true }).catch(() => undefined);
       throw error;
     }
+    const etag = `"${hash.digest("hex")}"`;
     session.parts.set(partNumber, { path: partPath, etag, url: session.partUrls[partNumber - 1]! });
     session.expiresAt = Date.now() + multipartUploadLifetimeMs;
     return reply.header("etag", etag).send({});
@@ -6910,8 +7569,10 @@ export class MlflowTrackingServer {
     const partPaths = orderedParts.map((part) => part.path);
     if (context.artifact.kind === "run") {
       await this.store.writeArtifactMultipart(context.artifact.runId, artifactPath, partPaths);
-    } else {
+    } else if (context.artifact.kind === "logged-model") {
       await this.store.writeLoggedModelArtifactMultipart(context.artifact.modelId, artifactPath, partPaths);
+    } else {
+      await this.store.writeProxiedTraceArtifactMultipart({ ...context.artifact.trace, artifactPath }, partPaths);
     }
     await this.releaseMultipartSession(session);
     return reply.send({});
@@ -6931,6 +7592,13 @@ export class MlflowTrackingServer {
   }
 
   private async multipartArtifactContext(wildcard: string): Promise<MultipartArtifactContext> {
+    const trace = await this.store.findProxiedTraceArtifact(wildcard, true);
+    if (trace !== undefined) {
+      return {
+        artifact: { kind: "trace", trace: { ...trace, artifactPath: "" } },
+        directoryPath: trace.artifactPath.split("/").filter(Boolean),
+      };
+    }
     const segments = wildcard.split("/").filter(Boolean);
     let result: (MultipartArtifactContext & { matchedIndex: number }) | undefined;
     for (let index = 0; index < segments.length; index += 1) {
@@ -6952,7 +7620,7 @@ export class MlflowTrackingServer {
 
   private getMultipartSession(
     uploadId: string,
-    artifact?: WritableArtifact,
+    artifact?: MultipartArtifact,
     artifactPath?: string,
   ): MultipartUploadSession {
     const session = this.multipartUploads.get(uploadId);
@@ -7424,6 +8092,21 @@ async function logGatewayInvocationTrace(
   if (usage?.inputTokens !== undefined) attributes.push({ key: "gen_ai.usage.input_tokens", value: { intValue: String(usage.inputTokens) } });
   if (usage?.outputTokens !== undefined) attributes.push({ key: "gen_ai.usage.output_tokens", value: { intValue: String(usage.outputTokens) } });
   if (usage?.totalTokens !== undefined) attributes.push({ key: "gen_ai.usage.total_tokens", value: { intValue: String(usage.totalTokens) } });
+  if (usage !== undefined) {
+    const disjoint = /anthropic|claude/i.test(provider);
+    const input = usage.inputTokens === undefined ? undefined : usage.inputTokens
+      + (disjoint ? (usage.cacheReadInputTokens ?? 0) + (usage.cacheCreationInputTokens ?? 0) : 0);
+    const tokenUsage = {
+      ...(input === undefined ? {} : { input_tokens: input }),
+      ...(usage.outputTokens === undefined ? {} : { output_tokens: usage.outputTokens }),
+      ...(input === undefined || usage.outputTokens === undefined ? {} : { total_tokens: input + usage.outputTokens }),
+      ...(usage.cacheReadInputTokens === undefined ? {} : { cache_read_input_tokens: usage.cacheReadInputTokens }),
+      ...(usage.cacheCreationInputTokens === undefined ? {} : { cache_creation_input_tokens: usage.cacheCreationInputTokens }),
+    };
+    attributes.push({ key: "mlflow.chat.tokenUsage", value: { stringValue: JSON.stringify(tokenUsage) } });
+    const cost = model === undefined ? undefined : gatewayCostBreakdown(model.definition, usage);
+    if (cost !== undefined) attributes.push({ key: "mlflow.llm.cost", value: { stringValue: JSON.stringify(cost) } });
+  }
   if (error !== undefined) {
     attributes.push({ key: "error.type", value: { stringValue: error instanceof Error ? error.name : "GatewayProviderError" } });
     attributes.push({ key: "exception.message", value: { stringValue: tracePreview(error instanceof Error ? error.message : String(error)) } });
@@ -7596,6 +8279,10 @@ function queryOf(request: FastifyRequest): Record<string, unknown> {
   return record(request.query, "Query parameters must be an object.");
 }
 
+function deleteParameters(request: FastifyRequest): Record<string, unknown> {
+  return { ...queryOf(request), ...(request.body === undefined ? {} : bodyOf(request)) };
+}
+
 function skillRouteIdentity(request: FastifyRequest): { name: string; organization: string } {
   const params = request.params as Record<string, string>;
   const organization = params.organization ?? "";
@@ -7757,8 +8444,10 @@ function validateArtifactSegments(segments: string[]): void {
   }
 }
 
-function artifactKey(artifact: WritableArtifact): string {
-  return artifact.kind === "run" ? `run:${artifact.runId}` : `logged-model:${artifact.modelId}`;
+function artifactKey(artifact: MultipartArtifact): string {
+  if (artifact.kind === "run") return `run:${artifact.runId}`;
+  if (artifact.kind === "trace") return `trace:${artifact.trace.traceId}`;
+  return `logged-model:${artifact.modelId}`;
 }
 
 function requiredRunIdentifier(value: Record<string, unknown>): string {
@@ -7846,8 +8535,9 @@ function optionalNumber(value: Record<string, unknown>, key: string): number | u
 function optionalBoolean(value: Record<string, unknown>, key: string): boolean | undefined {
   const item = value[key];
   if (item === undefined || item === null) return undefined;
-  if (item === true || item === "true" || item === "1") return true;
-  if (item === false || item === "false" || item === "0") return false;
+  const normalized = typeof item === "string" ? item.toLowerCase() : item;
+  if (normalized === true || normalized === "true" || normalized === "1") return true;
+  if (normalized === false || normalized === "false" || normalized === "0") return false;
   throw invalidParameter(`'${key}' must be a boolean.`);
 }
 
@@ -8358,6 +9048,36 @@ function protobufInteger(value: unknown, field: string): number {
   const parsed = typeof value === "string" && /^-?\d+$/.test(value) ? Number(value) : value;
   if (typeof parsed !== "number" || !Number.isSafeInteger(parsed)) throw invalidParameter(`'${field}' must be a safe integer.`);
   return parsed;
+}
+
+function artifactUploadStream(request: FastifyRequest, limit: number): Readable {
+  const body = request.body;
+  if (!(body instanceof Readable)) throw invalidParameter("Artifact upload body is required.");
+  const source: Readable = body;
+  const tooLarge = (): MlflowServiceError => new MlflowServiceError(
+    "INVALID_PARAMETER_VALUE", 413, `Artifact upload exceeds the ${limit}-byte limit.`,
+  );
+  const length = request.headers["content-length"];
+  if (length !== undefined && Number(length) > limit) {
+    source.resume();
+    throw tooLarge();
+  }
+  async function* limited(): AsyncGenerator<Buffer> {
+    let size = 0;
+    let complete = false;
+    try {
+      for await (const chunk of source.iterator({ destroyOnReturn: false })) {
+        const bytes = Buffer.from(chunk);
+        size += bytes.length;
+        if (size > limit) throw tooLarge();
+        yield bytes;
+      }
+      complete = true;
+    } finally {
+      if (!complete && !source.destroyed) source.resume();
+    }
+  }
+  return Readable.from(limited(), { objectMode: false });
 }
 
 function bodyToBytes(body: unknown): Uint8Array {

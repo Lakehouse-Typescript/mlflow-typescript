@@ -1,9 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { Run } from "./types.js";
 
 export interface ActiveRunContext {
   runId?: string;
   parent?: ActiveRunContext;
   pending?: boolean;
+  pendingRun?: Promise<Run>;
   ended?: boolean;
   runSequence?: number;
   lastActiveRunId?: string;
@@ -15,6 +17,12 @@ let runSequence = 0;
 
 export function getActiveRunId(): string | undefined {
   return getActiveRunContext()?.runId;
+}
+
+export function getPendingActiveRun(): Promise<Run> | undefined {
+  let context = activeRunContext.getStore();
+  while (context !== undefined && context.ended === true) context = context.parent;
+  return context?.pending === true ? context.pendingRun : undefined;
 }
 
 export function getLastActiveRunId(): string | undefined {
@@ -60,6 +68,7 @@ export function setActiveRunContextId(context: ActiveRunContext, runId: string):
   if (normalizedRunId.length === 0) throw new TypeError("Active run ID must not be empty.");
   context.runId = normalizedRunId;
   context.pending = false;
+  delete context.pendingRun;
   context.runSequence = ++runSequence;
 }
 

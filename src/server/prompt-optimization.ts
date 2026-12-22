@@ -19,7 +19,7 @@ export class MlflowPromptOptimizationService {
   private running = 0;
   private closing = false;
   private pumpScheduled = false;
-  private readonly ready: Promise<void>;
+  readonly ready: Promise<void>;
 
   constructor(
     private readonly store: MlflowStore,
