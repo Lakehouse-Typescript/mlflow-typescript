@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — 2026-12-15
+## 0.1.0 — 2026-12-23
 
 - Adds an MLflow-compatible tracking server and TypeScript client for
   experiments, runs, metrics, parameters, tags, traces, assessments, and models.
