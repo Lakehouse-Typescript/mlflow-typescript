@@ -49,4 +49,14 @@ test("trace reads and artifacts respect experiment permissions", async (context)
   const artifact = `${uri}/api/2.0/mlflow-artifacts/artifacts/${location.slice("mlflow-artifacts:/".length)}/span.json`;
   assert.equal((await fetch(artifact, { headers })).status, 403);
   assert.equal((await fetch(artifact, { method: "PUT", headers: { ...headers, "content-type": "application/octet-stream" }, body: "data" })).status, 403);
+  assert.equal((await fetch(artifact, { method: "HEAD", headers })).status, 403);
+  const adminHeaders = { authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}` };
+  const upload = await fetch(artifact, {
+    method: "PUT", headers: { ...adminHeaders, "content-type": "application/octet-stream" }, body: "trace data",
+  });
+  assert.equal(upload.status, 200);
+  await admin.revokeAuthUserPermission("reader", "experiment", restricted);
+  await admin.grantAuthUserPermission("reader", "experiment", restricted, "READ");
+  assert.equal((await fetch(artifact, { method: "HEAD", headers })).status, 200);
+  assert.equal(await (await fetch(artifact, { headers })).text(), "trace data");
 });

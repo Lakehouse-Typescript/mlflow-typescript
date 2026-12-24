@@ -1347,7 +1347,7 @@ export class MlflowTrackingServer {
         const tracePath = rawPath.replace(/^mlflow-artifacts:\//, "");
         const traceArtifact = await this.store.findProxiedTraceArtifact(tracePath, true);
         if (traceArtifact !== undefined) {
-          await this.requireNativeAuthTracePermission(request, principal, traceArtifact.experimentId, request.method === "GET" ? read : edit);
+          await this.requireNativeAuthTracePermission(request, principal, traceArtifact.experimentId, request.method === "GET" || request.method === "HEAD" ? read : edit);
           return true;
         }
       }
@@ -7383,28 +7383,38 @@ export class MlflowTrackingServer {
   }
 
   private async handleArtifactRequest(request: FastifyRequest, reply: FastifyReply): Promise<unknown> {
+    const readOnly = request.method === "GET" || request.method === "HEAD";
+    if (!readOnly && request.method !== "PUT" && request.method !== "DELETE") {
+      return reply.code(405).header("Allow", "GET, HEAD, PUT, DELETE").send();
+    }
+    const sendArtifact = (stream: Readable) => {
+      reply.type("application/octet-stream");
+      // Fastify drains HEAD streams by default. Close the artifact before that hook runs.
+      if (request.method === "HEAD") stream.destroy();
+      return reply.send(stream);
+    };
     const wildcard = (request.params as Record<string, string>)["*"] ?? "";
     const traceArtifact = await this.store.findProxiedTraceArtifact(wildcard);
     if (traceArtifact !== undefined) {
-      if (request.method === "GET") {
-        return reply.type("application/octet-stream").send(await this.store.openProxiedTraceArtifact(traceArtifact));
+      if (readOnly) {
+        return sendArtifact(await this.store.openProxiedTraceArtifact(traceArtifact));
       }
       if (request.method === "PUT") {
         await this.store.writeProxiedTraceArtifactStream(traceArtifact, artifactUploadStream(request, this.bodyLimit));
-      } else {
+      } else if (request.method === "DELETE") {
         await this.store.deleteProxiedTraceArtifact(traceArtifact);
       }
       return reply.send({});
     }
     const artifact = await this.resolveArtifactPath(wildcard);
     const { artifactPath } = artifact;
-    if (request.method === "GET") {
+    if (readOnly) {
       const stream = artifact.kind === "run"
         ? await this.store.openArtifactStream(artifact.runId, artifactPath)
         : artifact.kind === "logged-model"
           ? await this.store.openLoggedModelArtifactStream(artifact.modelId, artifactPath)
           : await this.store.openUploadedSkillArtifactStream(artifactPath);
-      return reply.type("application/octet-stream").send(stream);
+      return sendArtifact(stream);
     }
     if (request.method === "PUT") {
       if (artifact.kind === "skill") throw new MlflowServiceError("PERMISSION_DENIED", 403, "Uploaded Skill content is immutable.");

@@ -33,6 +33,21 @@ async function withServer(storeFactory, runTest) {
   }
 }
 
+test("HEAD preserves artifact bytes and only DELETE removes the file", async () => {
+  await withServer(undefined, async ({ uri, client, run }) => {
+    const url = artifactUrl(uri, run, "data/file");
+    const bytes = Buffer.from([0, 255, 1]);
+    await client.uploadArtifact(run.info.run_id, "data/file", bytes);
+    const head = await fetch(url, { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.get("content-type"), "application/octet-stream");
+    assert.equal((await head.arrayBuffer()).byteLength, 0);
+    assert.deepEqual(Buffer.from(await (await fetch(url)).arrayBuffer()), bytes);
+    assert.equal((await fetch(url, { method: "DELETE" })).status, 200);
+    assert.equal((await fetch(url, { method: "HEAD" })).status, 404);
+  });
+});
+
 test("artifact uploads preserve arbitrary media bytes and enforce the limit", async () => {
   await withServer(undefined, async ({ uri, client, run }) => {
     const url = artifactUrl(uri, run, "data/file");
