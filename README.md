@@ -6,7 +6,7 @@ A TypeScript implementation of the MLflow tracking platform. It includes a
 tracking server, browser UI, metadata storage, artifact storage, and a Node.js
 client for experiments, models, and traces.
 
-[Quick start](#quick-start) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 
 ## Quick start
 
@@ -53,8 +53,7 @@ token raises `MlflowError` and a zero total skips the first request.
 
 ## Documentation
 
-See the [documentation index](docs/index.md) for links by task. The
-[changelog](CHANGELOG.md) lists releases.
+See the [documentation index](docs/index.md) for links by task.
 
 ## Development
 
