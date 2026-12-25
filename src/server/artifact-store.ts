@@ -4,6 +4,7 @@ import { mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile }
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { checkArtifactToken } from "../artifact-pages.js";
 import type { FileInfo } from "../types.js";
 import { invalidParameter, missingResource } from "./service-error.js";
 
@@ -26,6 +27,40 @@ export interface MlflowArtifactStore {
 export interface MlflowArtifactListOptions {
   pageToken?: string;
   maxResults?: number;
+}
+
+export interface MlflowArtifactIterationOptions extends MlflowArtifactListOptions {
+  /** Total across all pages. Zero completes without contacting the store. */
+  maxItems: number;
+}
+
+/** List one directory lazily, checking continuation tokens even on empty pages. */
+export async function* iterateArtifacts(
+  store: Pick<MlflowArtifactStore, "list">,
+  rootKey: string,
+  artifactPath: string,
+  options: MlflowArtifactIterationOptions,
+): AsyncGenerator<FileInfo> {
+  let remaining = options.maxItems;
+  if (!Number.isSafeInteger(remaining) || remaining < 0) {
+    throw new RangeError("maxItems must be a non-negative safe integer.");
+  }
+  const pageSize = validateArtifactListLimit(options.maxResults);
+  let pageToken = options.pageToken;
+  const seen = new Set<string>();
+  while (remaining > 0) {
+    if (pageToken !== undefined) checkArtifactToken(seen, pageToken);
+    const page = await store.list(rootKey, artifactPath, {
+      maxResults: Math.min(pageSize, remaining),
+      ...(pageToken === undefined ? {} : { pageToken }),
+    });
+    for (const file of page.files) {
+      yield file;
+      if (--remaining === 0) return;
+    }
+    pageToken = page.nextPageToken;
+    if (pageToken === undefined || pageToken === "") return;
+  }
 }
 
 export interface MlflowArtifactListPage {

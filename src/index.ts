@@ -89,7 +89,7 @@ export type {
   MlflowModelPredictor,
   MlflowModelServerOptions,
 } from "./model-server.js";
-export { FileSystemMlflowArtifactStore } from "./server/artifact-store.js";
+export { FileSystemMlflowArtifactStore, iterateArtifacts, type MlflowArtifactIterationOptions } from "./server/artifact-store.js";
 export type { MlflowXFrameOptions } from "./server/security.js";
 export type { MlflowArtifactListOptions, MlflowArtifactListPage, MlflowArtifactStore, MlflowPresignedArtifactUrl } from "./server/artifact-store.js";
 export { S3MlflowArtifactStore } from "./server/s3-artifact-store.js";

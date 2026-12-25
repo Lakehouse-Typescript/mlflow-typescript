@@ -133,3 +133,22 @@ test("multipart parts are streamed and rejected retries preserve the prior part"
     assert.deepEqual(Buffer.from(await client.downloadArtifact(run.info.run_id, "parts")), bytes);
   });
 });
+
+test("artifact iteration budgets requests and guards against cycles", async () => {
+  const { iterateArtifacts } = await import("../dist/index.js");
+  const requests = [];
+  const store = { async list(root, path, options) {
+    requests.push(options);
+    return { files: [{ path: "a" }, { path: "b" }], nextPageToken: "next" };
+  } };
+  const list = (maxItems) => iterateArtifacts(store, "run", "", { maxItems, maxResults: 2 });
+  assert.deepEqual(await Array.fromAsync(list(0)), []);
+  await assert.rejects(Array.fromAsync(list(NaN)), RangeError);
+  assert.equal(requests.length, 0);
+  assert.equal((await Array.fromAsync(list(3))).length, 3);
+  assert.deepEqual(requests, [{ maxResults: 2 }, { maxResults: 1, pageToken: "next" }]);
+  for await (const file of list(9)) { assert.equal(file.path, "a"); break; }
+  assert.equal(requests.length, 3);
+  const empty = { list: async () => ({ files: [], nextPageToken: "again" }) };
+  await assert.rejects(Array.fromAsync(iterateArtifacts(empty, "run", "", { maxItems: 1 })), /repeated page token/);
+});

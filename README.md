@@ -37,6 +37,14 @@ npm install mssql                              # SQL Server
 npm install sharp                              # Image logging
 ```
 
+## List a bounded directory
+
+`iterateArtifacts(store, rootKey, "models", { maxResults: 50, maxItems: 120 })`
+returns an async iterator. Import it from `mlflow-typescript` and loop with
+`for await`. The final request asks for at most 20 entries after two full
+pages. Breaking the loop stops further requests. A repeated continuation
+token raises `MlflowError` and a zero total skips the first request.
+
 ## Documentation
 
 See the [documentation index](docs/index.md) for links by task. The

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { MlflowClient } from "./client.js";
+import { checkArtifactToken } from "./artifact-pages.js";
 import { MlflowError } from "./errors.js";
 import type { FileInfo, RunStatus, RunTag } from "./types.js";
 import { MlflowProjectCancelledError } from './error-definitions.js';
@@ -636,8 +637,7 @@ async function listProjectRunArtifacts(client: MlflowClient, runId: string, path
     files.push(...page.items);
     pageToken = page.nextPageToken;
     if (pageToken !== undefined) {
-      if (seenPageTokens.has(pageToken)) throw new Error("Artifact listing returned a repeated page token.");
-      seenPageTokens.add(pageToken);
+      checkArtifactToken(seenPageTokens, pageToken);
     }
   } while (pageToken !== undefined);
   return files;
@@ -652,8 +652,7 @@ async function listProjectUriArtifacts(client: MlflowClient, uri: string): Promi
     files.push(...page.items);
     pageToken = page.nextPageToken;
     if (pageToken !== undefined) {
-      if (seenPageTokens.has(pageToken)) throw new Error("Artifact listing returned a repeated page token.");
-      seenPageTokens.add(pageToken);
+      checkArtifactToken(seenPageTokens, pageToken);
     }
   } while (pageToken !== undefined);
   return files;
