@@ -20,7 +20,7 @@ export class AzureMlflowArtifactStore implements MlflowArtifactStore {
     const root = normalizeArtifactPath(rootKey, true);
     const path = normalizeArtifactPath(artifactPath, true);
     const repositoryPath = [root, path].filter((part) => part.length > 0).join("/");
-    const page = await this.repository.list(repositoryPath, options.pageToken, options.maxResults);
+    const page = await this.repository.list(repositoryPath, options.pageToken, options.maxResults, options.signal);
     const rootPrefix = root.length === 0 ? "" : `${root}/`;
     const files: FileInfo[] = page.items.map((file) => ({
       ...file,

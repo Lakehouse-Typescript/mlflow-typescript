@@ -152,3 +152,21 @@ test("artifact iteration budgets requests and guards against cycles", async () =
   const empty = { list: async () => ({ files: [], nextPageToken: "again" }) };
   await assert.rejects(Array.fromAsync(iterateArtifacts(empty, "run", "", { maxItems: 1 })), /repeated page token/);
 });
+
+test("aborting a pending artifact page releases the reader and forwards the reason", async () => {
+  const { iterateArtifacts } = await import("../dist/index.js");
+  const controller = new AbortController();
+  const reason = new Error("done");
+  let calls = 0;
+  const store = { list(_root, _path, { signal }) {
+    calls++;
+    assert.equal(signal, controller.signal);
+    return new Promise(() => {});
+  } };
+  const read = () => iterateArtifacts(store, "run", "", { maxItems: 1, signal: controller.signal }).next();
+  const pending = read();
+  controller.abort(reason);
+  await assert.rejects(pending, error => error === reason);
+  await assert.rejects(read(), error => error === reason);
+  assert.equal(calls, 1);
+});

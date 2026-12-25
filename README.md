@@ -39,6 +39,12 @@ npm install sharp                              # Image logging
 
 ## List a bounded directory
 
+Pass `signal: AbortSignal.timeout(5000)` alongside `maxItems` to bound the wait
+for a page. Cancellation stops the iterator and forwards the signal to the store.
+S3 and Azure cancel the underlying request. Stores that ignore the signal
+may finish their current request after the caller returns.
+
+
 `iterateArtifacts(store, rootKey, "models", { maxResults: 50, maxItems: 120 })`
 returns an async iterator. Import it from `mlflow-typescript` and loop with
 `for await`. The final request asks for at most 20 entries after two full

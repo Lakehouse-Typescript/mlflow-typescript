@@ -25,6 +25,8 @@ export interface MlflowArtifactStore {
 }
 
 export interface MlflowArtifactListOptions {
+  /** Cancel the current request and stop further pages. */
+  signal?: AbortSignal;
   pageToken?: string;
   maxResults?: number;
 }
@@ -41,6 +43,8 @@ export async function* iterateArtifacts(
   artifactPath: string,
   options: MlflowArtifactIterationOptions,
 ): AsyncGenerator<FileInfo> {
+  const { signal } = options;
+  signal?.throwIfAborted();
   let remaining = options.maxItems;
   if (!Number.isSafeInteger(remaining) || remaining < 0) {
     throw new RangeError("maxItems must be a non-negative safe integer.");
@@ -50,16 +54,40 @@ export async function* iterateArtifacts(
   const seen = new Set<string>();
   while (remaining > 0) {
     if (pageToken !== undefined) checkArtifactToken(seen, pageToken);
-    const page = await store.list(rootKey, artifactPath, {
+    signal?.throwIfAborted();
+    const page = await loadPage(store, rootKey, artifactPath, {
+      ...(signal === undefined ? {} : { signal }),
       maxResults: Math.min(pageSize, remaining),
       ...(pageToken === undefined ? {} : { pageToken }),
     });
     for (const file of page.files) {
+      signal?.throwIfAborted();
       yield file;
       if (--remaining === 0) return;
     }
     pageToken = page.nextPageToken;
     if (pageToken === undefined || pageToken === "") return;
+  }
+}
+
+// A custom store can finish after its caller has stopped waiting.
+async function loadPage(
+  store: Pick<MlflowArtifactStore, "list">,
+  rootKey: string,
+  artifactPath: string,
+  options: MlflowArtifactListOptions,
+): Promise<MlflowArtifactListPage> {
+  const { signal } = options;
+  if (!signal) return store.list(rootKey, artifactPath, options);
+  let abort!: () => void;
+  const promise = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+  });
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([promise, store.list(rootKey, artifactPath, options)]);
+  } finally {
+    signal.removeEventListener("abort", abort);
   }
 }
 
@@ -87,6 +115,7 @@ export class FileSystemMlflowArtifactStore implements MlflowArtifactStore {
     artifactPath: string,
     options: MlflowArtifactListOptions = {},
   ): Promise<MlflowArtifactListPage> {
+    options.signal?.throwIfAborted();
     const normalizedPath = normalizeArtifactSegments(artifactPath, true);
     const { root, target } = await this.targetPath(rootKey, artifactPath, normalizedPath.length === 0);
     let entries;
@@ -99,6 +128,7 @@ export class FileSystemMlflowArtifactStore implements MlflowArtifactStore {
     }
     const files: FileInfo[] = [];
     for (const entry of entries) {
+      options.signal?.throwIfAborted();
       if (entry.isSymbolicLink()) continue;
       const childPath = join(target, entry.name);
       const metadata = await stat(childPath);

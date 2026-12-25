@@ -51,7 +51,7 @@ export class S3MlflowArtifactStore implements MlflowArtifactStore {
       Delimiter: "/",
       MaxKeys: maxResults,
       ...(options.pageToken === undefined ? {} : { ContinuationToken: options.pageToken }),
-    }));
+    }), options.signal ? { abortSignal: options.signal } : {});
 
     const files: FileInfo[] = [];
     for (const entry of response.CommonPrefixes ?? []) {

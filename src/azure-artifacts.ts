@@ -115,14 +115,14 @@ export class MlflowAzureArtifactRepository {
     return this.sharedKeyCredential !== undefined || this.canRequestUserDelegationKey;
   }
 
-  async list(path = "", pageToken?: string, maxResults = maximumPageSize): Promise<Page<FileInfo>> {
+  async list(path = "", pageToken?: string, maxResults = maximumPageSize, signal?: AbortSignal): Promise<Page<FileInfo>> {
     if (!Number.isSafeInteger(maxResults) || maxResults < 1 || maxResults > maximumPageSize) {
       throw new RangeError(`Artifact list maxResults must be an integer from 1 to ${maximumPageSize}.`);
     }
     const relativePath = normalizeAzureArtifactPath(path, true);
     const rootKey = joinAzureArtifactPath(this.prefix, relativePath);
     const listingPrefix = rootKey.length === 0 ? "" : `${rootKey}/`;
-    const iterator = this.container.listBlobsByHierarchy("/", { prefix: listingPrefix }).byPage({
+    const iterator = this.container.listBlobsByHierarchy("/", { prefix: listingPrefix, ...(signal ? { abortSignal: signal } : {}) }).byPage({
       maxPageSize: maxResults,
       ...(pageToken === undefined ? {} : { continuationToken: pageToken }),
     });
