@@ -1,4 +1,5 @@
-import { Storage, type Bucket, type File } from "@google-cloud/storage";
+import { createRequire } from "node:module";
+import type { Storage, Bucket, File } from "@google-cloud/storage";
 import { PassThrough, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { FileInfo, MlflowPresignedArtifactUrlResponse, MultipartArtifactUploadOptions, Page } from "./types.js";
@@ -58,6 +59,7 @@ export class MlflowGcsArtifactRepository {
     const location = parseMlflowGcsArtifactUri(artifactUri);
     this.bucketName = location.bucket;
     this.prefix = location.prefix;
+    const { Storage }: typeof import("@google-cloud/storage") = createRequire(import.meta.url)("@google-cloud/storage");
     this.storage = new Storage();
     this.bucket = this.storage.bucket(this.bucketName);
   }

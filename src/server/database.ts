@@ -2,9 +2,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import BetterSqlite3 from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { createPool, type Pool as MysqlPool, type PoolConnection as MysqlPoolConnection, type ResultSetHeader } from "mysql2/promise";
-import * as mssql from "mssql";
+import { createRequire } from "node:module";
+import type { Pool as MysqlPool, PoolConnection as MysqlPoolConnection, ResultSetHeader } from "mysql2/promise";
+import type * as mssql from "mssql";
 import { Pool, types as pgTypes } from "pg";
+
+const require = createRequire(import.meta.url);
 
 export type SqlValue = null | undefined | string | number | bigint | boolean | Buffer | Uint8Array;
 
@@ -406,6 +409,7 @@ class MysqlDatabase implements MlflowDatabase {
 
 class MssqlDatabase implements MlflowDatabase {
   readonly dialect = "mssql" as const;
+  private readonly driver: typeof mssql = require("mssql");
   private readonly pool: mssql.ConnectionPool;
   private readonly schema: string | undefined;
   private readonly schemaReady: Promise<void>;
@@ -422,7 +426,7 @@ class MssqlDatabase implements MlflowDatabase {
       throw new TypeError("SQL Server schema names must be lowercase identifiers containing letters, numbers, and underscores.");
     }
     this.schema = schema;
-    this.pool = new mssql.ConnectionPool(parseMssqlConnectionUri(connectionString));
+    this.pool = new this.driver.ConnectionPool(parseMssqlConnectionUri(connectionString));
     this.pool.on("error", (error: Error) => this.reportError(error));
     this.schemaReady = this.pool.connect().then(async () => {
       if (schema === undefined) return;
@@ -499,7 +503,7 @@ class MssqlDatabase implements MlflowDatabase {
     const execute = async (): Promise<T> => {
       await this.schemaReady;
       if (this.transactionContext.getStore() !== undefined) return await callback();
-      const transaction = new mssql.Transaction(this.pool);
+      const transaction = new this.driver.Transaction(this.pool);
       await transaction.begin();
       try {
         const value = await this.transactionContext.run(transaction, callback);
@@ -555,10 +559,10 @@ class MssqlDatabase implements MlflowDatabase {
         if (Number.isInteger(normalized) && !Number.isSafeInteger(normalized)) {
           throw new RangeError("SQL Server integer parameters must be within the JavaScript safe integer range.");
         }
-        request.input(name, Number.isInteger(normalized) ? mssql.BigInt : mssql.Float,
+        request.input(name, Number.isInteger(normalized) ? this.driver.BigInt : this.driver.Float,
           Number.isInteger(normalized) ? normalized.toString() : normalized);
       } else if (typeof normalized === "bigint") {
-        request.input(name, mssql.BigInt, normalized.toString());
+        request.input(name, this.driver.BigInt, normalized.toString());
       } else {
         request.input(name, normalized);
       }
@@ -651,6 +655,7 @@ function normalizeMssqlValue(value: unknown): unknown {
 
 function normalizeMssqlBigIntRows(rows: mssql.IRecordSet<any> | undefined): void {
   if (rows === undefined) return;
+  const mssql: typeof import("mssql") = require("mssql");
   const bigIntColumns = Object.entries(rows.columns)
     .filter(([, metadata]) => metadata.type === mssql.BigInt)
     .map(([column]) => column);
@@ -1221,6 +1226,7 @@ function createMysqlPool(connectionUri: string): MysqlPool {
   const uri = new URL(connectionUri);
   uri.searchParams.set("supportBigNumbers", "true");
   uri.searchParams.set("bigNumberStrings", "false");
+  const { createPool }: typeof import("mysql2/promise") = require("mysql2/promise");
   return createPool(uri.toString());
 }
 

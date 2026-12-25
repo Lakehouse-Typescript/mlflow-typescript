@@ -1,16 +1,14 @@
-import { DefaultAzureCredential } from "@azure/identity";
-import {
-  BlobServiceClient,
-  BlobSASPermissions,
-  SASProtocol,
-  StorageSharedKeyCredential,
-  generateBlobSASQueryParameters,
-  type UserDelegationKey,
-} from "@azure/storage-blob";
+import { createRequire } from "node:module";
+import type { BlobServiceClient, StorageSharedKeyCredential, UserDelegationKey } from "@azure/storage-blob";
 import { Buffer } from "node:buffer";
 import { Readable } from "node:stream";
 import type { FileInfo, MlflowPresignedArtifactUrlResponse, MultipartArtifactUploadOptions, Page } from "./types.js";
 import { MlflowError } from "./errors.js";
+
+const require = createRequire(import.meta.url);
+function blobSdk(): typeof import("@azure/storage-blob") {
+  return require("@azure/storage-blob");
+}
 
 const maximumPageSize = 1000;
 const maximumDeleteBatchSize = 64;
@@ -81,6 +79,7 @@ export class MlflowAzureArtifactRepository {
   private delegationKeyExpiresAt = 0;
 
   constructor(artifactUri: string) {
+    const { BlobServiceClient, StorageSharedKeyCredential } = blobSdk();
     const location = parseMlflowAzureArtifactUri(artifactUri);
     this.account = location.account;
     this.containerName = location.container;
@@ -105,6 +104,7 @@ export class MlflowAzureArtifactRepository {
       this.canRequestUserDelegationKey = false;
     } else {
       this.sharedKeyCredential = undefined;
+      const { DefaultAzureCredential }: typeof import("@azure/identity") = require("@azure/identity");
       this.service = new BlobServiceClient(`https://${this.account}.blob.core.windows.net`, new DefaultAzureCredential());
       this.canRequestUserDelegationKey = true;
     }
@@ -285,6 +285,7 @@ export class MlflowAzureArtifactRepository {
     const startsOn = new Date(now - 60_000);
     const maximumExpiry = startsOn.getTime() + maximumSignedUrlExpirationSeconds * 1000;
     const expiresOn = new Date(Math.min(now + expiration * 1000, maximumExpiry));
+    const { BlobSASPermissions, SASProtocol, generateBlobSASQueryParameters } = blobSdk();
     const signatureValues = {
       containerName: this.containerName,
       blobName,

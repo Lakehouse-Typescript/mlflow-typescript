@@ -1,5 +1,7 @@
 # MLflow TypeScript
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 A TypeScript implementation of the MLflow tracking platform. It includes a
 tracking server, browser UI, metadata storage, artifact storage, and a Node.js
 client for experiments, models, and traces.
@@ -23,6 +25,18 @@ To run from a checkout, use `npm install`, `npm run build`, and `npm start`.
 The [user guide](docs/guide.md) covers database setup, artifact stores,
 projects, client tracking, model serving, tracing, and evaluation workflows.
 
+## Optional integrations
+
+Install the drivers for the features you use alongside `mlflow-typescript`. For a global CLI installation, add `--global` to the matching command.
+
+```sh
+npm install @azure/identity @azure/storage-blob  # Azure artifacts
+npm install @google-cloud/storage               # Google Cloud Storage
+npm install mysql2                             # MySQL
+npm install mssql                              # SQL Server
+npm install sharp                              # Image logging
+```
+
 ## Documentation
 
 See the [documentation index](docs/index.md) for links by task. The
@@ -39,3 +53,6 @@ npm run typecheck
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+[lh-pkg]: https://www.npmjs.com/package/mlflow-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
