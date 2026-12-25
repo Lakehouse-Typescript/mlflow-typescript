@@ -324,7 +324,7 @@ function createOtlpPayload(rows: PredictedRow[], datasetId?: string): Record<str
         attributes: [{ key: "service.name", value: { stringValue: "mlflow-typescript-evaluation" } }],
       },
       scopeSpans: [{
-        scope: { name: "mlflow-typescript", version: "0.1.0" },
+        scope: { name: "mlflow-typescript", version: "0.2.0" },
         spans: rows.map((row) => ({
           traceId: row.traceId.slice(3),
           spanId: row.spanId,

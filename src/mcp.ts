@@ -693,7 +693,7 @@ export async function runMlflowMcpServer(options: RunMlflowMcpServerOptions): Pr
   const enabledCategories = new Set(options.categories ?? categoriesFromEnvironment());
   const availableTools = tools.filter((tool) => enabledCategories.has(tool.category));
   const toolByName = new Map(availableTools.map((tool) => [tool.name, tool]));
-  const serverVersion = process.env.npm_package_version ?? "0.1.0";
+  const serverVersion = process.env.npm_package_version ?? "0.2.0";
   const lines = createInterface({ input, crlfDelay: Infinity });
 
   for await (const line of lines) {

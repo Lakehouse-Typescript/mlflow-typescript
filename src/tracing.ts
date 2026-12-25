@@ -203,7 +203,7 @@ async function exportTrace(trace: TraceState): Promise<void> {
         attributes: [{ key: "service.name", value: { stringValue: "mlflow-typescript" } }],
       },
       scopeSpans: [{
-        scope: { name: "mlflow-typescript", version: "0.1.0" },
+        scope: { name: "mlflow-typescript", version: "0.2.0" },
         spans: trace.spans,
       }],
     }],
