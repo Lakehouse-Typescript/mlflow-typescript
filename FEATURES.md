@@ -1,4 +1,6 @@
-# MLflow features
+# MLflow TypeScript features
+
+[Quick start](README.md#quick-start) · [mlflow-typescript](README.md)
 
 ## Track experiments
 

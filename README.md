@@ -1,10 +1,8 @@
-# MLflow TypeScript
+# MLflow TypeScript — Experiment tracking and model registry
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Track machine learning experiments, manage models, and inspect traces with an MLflow server and TypeScript client. Log runs from Node.js, store metadata and artifacts, and compare results in the browser UI.
 
-A TypeScript implementation of the MLflow tracking platform. It includes a
-tracking server, browser UI, metadata storage, artifact storage, and a Node.js
-client for experiments, models, and traces.
+Node.js 22.15.0+ · [`mlflow-typescript` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md) · [Guides](docs/index.md) · [Development](#development) · [License](LICENSE)
 
