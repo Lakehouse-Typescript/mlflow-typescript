@@ -74,8 +74,8 @@ Requirements: Node.js 22.15 or later.
 Load environment settings from a dotenv file before any command. Values already present in the shell take precedence:
 
 ```sh
-mlflow-ts --env-file .env server
-mlflow-ts --env-file=.env mcp run
+mlflow --env-file .env server
+mlflow --env-file=.env mcp run
 ```
 
 ```sh
@@ -115,7 +115,7 @@ Create the SQL Server database before startup. The server creates its metadata t
 Apply the current tracking and AI Gateway schema before starting a new server version:
 
 ```sh
-mlflow-ts db upgrade postgresql://mlflow:password@localhost:5432/mlflow
+mlflow db upgrade postgresql://mlflow:password@localhost:5432/mlflow
 ```
 
 The command accepts SQLite, PostgreSQL, MySQL, and SQL Server backends. If the URI is omitted, it uses `MLFLOW_BACKEND_STORE_URI`, `MLFLOW_SERVER_DATABASE`, or a database-valued `MLFLOW_TRACKING_URI`; otherwise it uses `./mlflow.db`. It runs the same schema initialization as server startup without opening an HTTP listener or writing to the configured artifact store.
@@ -149,10 +149,10 @@ entry_points:
 ```
 
 ```sh
-mlflow-ts run ./sales-forecast --entry-point train -P learning_rate=0.03
-mlflow-ts run https://github.com/example/forecast.git --version main --subdirectory projects/sales
-mlflow-ts run ./sales-forecast --entry-point scripts/train.py -P region=west
-mlflow-ts run ./sales-forecast --entry-point train --run-id <run-id>
+mlflow run ./sales-forecast --entry-point train -P learning_rate=0.03
+mlflow run https://github.com/example/forecast.git --version main --subdirectory projects/sales
+mlflow run ./sales-forecast --entry-point scripts/train.py -P region=west
+mlflow run ./sales-forecast --entry-point train --run-id <run-id>
 ```
 
 An entry point can also be a Python or shell script path. Parameters declared in `MLproject` fill command placeholders. Additional parameters are passed to the command as `--key value` arguments and logged with the run.
@@ -174,7 +174,7 @@ entry_points:
 ```
 
 ```sh
-mlflow-ts run ./sales-forecast --build-image -A network=host
+mlflow run ./sales-forecast --build-image -A network=host
 ```
 
 Docker projects also accept volume mappings under `docker_env.volumes`. SDK callers can pass `buildImage`, `dockerArgs`, and optional `dockerAuth` credentials. Authentication uses a temporary Docker configuration for the run.
@@ -202,18 +202,18 @@ try {
 Use the CLI to create, search, inspect, rename, delete, and restore experiments, and to create, list, inspect, delete, and restore runs. Search commands show a table by default and support JSON output for scripts.
 
 ~~~sh
-mlflow-ts experiments create --experiment-name forecasting
-mlflow-ts experiments csv --experiment-id <experiment-id> --filename runs.csv
-mlflow-ts experiments search --view active --output json
-mlflow-ts experiments get --experiment-name forecasting
-mlflow-ts experiments rename --experiment-id <experiment-id> --new-name sales-forecasting
-mlflow-ts experiments update --experiment-id <experiment-id> --trace-archival-retention 7d
-mlflow-ts experiments update --experiment-id <experiment-id> --trace-archive-now-older-than 1d
+mlflow experiments create --experiment-name forecasting
+mlflow experiments csv --experiment-id <experiment-id> --filename runs.csv
+mlflow experiments search --view active --output json
+mlflow experiments get --experiment-name forecasting
+mlflow experiments rename --experiment-id <experiment-id> --new-name sales-forecasting
+mlflow experiments update --experiment-id <experiment-id> --trace-archival-retention 7d
+mlflow experiments update --experiment-id <experiment-id> --trace-archive-now-older-than 1d
 
-mlflow-ts runs create --experiment-name sales-forecasting --run-name baseline --tags model=linear
-mlflow-ts runs list --experiment-id <experiment-id> --output json
-mlflow-ts runs describe --run-id <run-id>
-mlflow-ts runs link-traces --run-id <run-id> -t <trace-id> -t <another-trace-id>
+mlflow runs create --experiment-name sales-forecasting --run-name baseline --tags model=linear
+mlflow runs list --experiment-id <experiment-id> --output json
+mlflow runs describe --run-id <run-id>
+mlflow runs link-traces --run-id <run-id> -t <trace-id> -t <another-trace-id>
 ~~~
 
 Run creation uses MLFLOW_EXPERIMENT_ID or MLFLOW_EXPERIMENT_NAME when an experiment option is omitted. Listing uses MLFLOW_EXPERIMENT_ID by default. A run can link up to 100 traces per command with repeatable -t or --trace-id options. Set MLFLOW_TRACKING_URI to select the tracking server; MLFLOW_WORKSPACE and MLFLOW_TRACKING_* configure workspace and authentication. Deleted experiments and runs can be restored until permanent cleanup.
@@ -227,22 +227,22 @@ Experiment trace archival settings can be updated with a retention duration, an 
 Search traces for an experiment, retrieve a trace, remove selected or older traces, manage trace tags, and record feedback or expectations:
 
 ~~~sh
-mlflow-ts traces search --experiment-id <experiment-id> --max-results 50 --no-include-spans
-mlflow-ts traces search --filter-string "status = 'ERROR'" --output json
-mlflow-ts traces search --extract-fields "info.trace_id,info.state,data.spans.*.name"
-mlflow-ts traces get --trace-id <trace-id>
-mlflow-ts traces get --trace-id <trace-id> --extract-fields 'info.trace_id,info.tags.`mlflow.traceName`,data.spans.*.name'
-mlflow-ts traces delete --experiment-id <experiment-id> --trace-ids <trace-id>,<another-trace-id>
-mlflow-ts traces delete --experiment-id <experiment-id> --max-timestamp-millis <unix-milliseconds> --max-traces 100
-mlflow-ts traces set-tag --trace-id <trace-id> --key environment --value production
-mlflow-ts traces delete-tag --trace-id <trace-id> --key environment
-mlflow-ts traces log-feedback --trace-id <trace-id> --name helpful --value true --rationale "Answered the question" \
+mlflow traces search --experiment-id <experiment-id> --max-results 50 --no-include-spans
+mlflow traces search --filter-string "status = 'ERROR'" --output json
+mlflow traces search --extract-fields "info.trace_id,info.state,data.spans.*.name"
+mlflow traces get --trace-id <trace-id>
+mlflow traces get --trace-id <trace-id> --extract-fields 'info.trace_id,info.tags.`mlflow.traceName`,data.spans.*.name'
+mlflow traces delete --experiment-id <experiment-id> --trace-ids <trace-id>,<another-trace-id>
+mlflow traces delete --experiment-id <experiment-id> --max-timestamp-millis <unix-milliseconds> --max-traces 100
+mlflow traces set-tag --trace-id <trace-id> --key environment --value production
+mlflow traces delete-tag --trace-id <trace-id> --key environment
+mlflow traces log-feedback --trace-id <trace-id> --name helpful --value true --rationale "Answered the question" \
   --metadata '{"reviewer":"user-1"}'
-mlflow-ts traces log-expectation --trace-id <trace-id> --name expected-answer --value '"A concise answer"'
-mlflow-ts traces get-assessment --trace-id <trace-id> --assessment-id <assessment-id>
-mlflow-ts traces update-assessment --trace-id <trace-id> --assessment-id <assessment-id> --value false \
+mlflow traces log-expectation --trace-id <trace-id> --name expected-answer --value '"A concise answer"'
+mlflow traces get-assessment --trace-id <trace-id> --assessment-id <assessment-id>
+mlflow traces update-assessment --trace-id <trace-id> --assessment-id <assessment-id> --value false \
   --rationale "Missed a key detail"
-mlflow-ts traces delete-assessment --trace-id <trace-id> --assessment-id <assessment-id>
+mlflow traces delete-assessment --trace-id <trace-id> --assessment-id <assessment-id>
 ~~~
 
 Search and deletion use MLFLOW_EXPERIMENT_ID when --experiment-id is omitted. Search displays a summary table by default; JSON output includes the next page token for continuing a search with --page-token. Trace searches include spans by default, and --no-include-spans returns metadata for a lighter response. Use --extract-fields with comma-separated dot paths to select fields for JSON or table output. A `*` selects every array item or object field, and backticks keep dotted keys such as `mlflow.traceName` together. Trace retrieval returns every field when no selection is provided.
@@ -265,7 +265,7 @@ export const scorers = [
 Compile the module to JavaScript and pass it to the CLI. Use `--scorers` to select a subset; without it, every exported scorer runs:
 
 ~~~sh
-mlflow-ts traces evaluate --trace-ids <trace-id>,<another-trace-id> \
+mlflow traces evaluate --trace-ids <trace-id>,<another-trace-id> \
   --scorer-module ./trace-scorers.js --output json
 ~~~
 
@@ -276,11 +276,11 @@ The SDK exposes the same workflow through `client.evaluateTraces({ traceIds, sco
 List run artifacts as JSON, download a run path or artifact URI, and upload a file or directory through the tracking server:
 
 ~~~sh
-mlflow-ts artifacts list --run-id <run-id> --artifact-path model
-mlflow-ts artifacts download --run-id <run-id> --artifact-path model
-mlflow-ts artifacts download --artifact-uri s3://bucket/path/to/model --dst-path ./downloads
-mlflow-ts artifacts log-artifact --run-id <run-id> --local-file ./metrics.json
-mlflow-ts artifacts log-artifacts --run-id <run-id> --local-dir ./reports --artifact-path reports
+mlflow artifacts list --run-id <run-id> --artifact-path model
+mlflow artifacts download --run-id <run-id> --artifact-path model
+mlflow artifacts download --artifact-uri s3://bucket/path/to/model --dst-path ./downloads
+mlflow artifacts log-artifact --run-id <run-id> --local-file ./metrics.json
+mlflow artifacts log-artifacts --run-id <run-id> --local-dir ./reports --artifact-path reports
 ~~~
 
 The server streams artifact uploads to stream-capable stores and writes multipart parts to temporary files as they arrive. Each upload or part uses the configured `bodyLimit`, which defaults to 100 MiB. Multipart uploads can combine multiple parts into a larger artifact.
@@ -315,12 +315,12 @@ Set MLFLOW_TRACKING_URI to select the server and MLFLOW_WORKSPACE to select a wo
 
 ## Clean up deleted tracking data
 
-`mlflow-ts gc` permanently removes soft-deleted runs, experiments, and logged models together with their artifacts. Set `MLFLOW_BACKEND_STORE_URI` to the tracking server's backend URI, and set `MLFLOW_ARTIFACTS_DESTINATION` when the server proxies artifacts through object storage.
+`mlflow gc` permanently removes soft-deleted runs, experiments, and logged models together with their artifacts. Set `MLFLOW_BACKEND_STORE_URI` to the tracking server's backend URI, and set `MLFLOW_ARTIFACTS_DESTINATION` when the server proxies artifacts through object storage.
 
 ```sh
-mlflow-ts gc --older-than 30d
-mlflow-ts gc --workspace research --older-than 7d
-mlflow-ts gc --all-workspaces --older-than 30d
+mlflow gc --older-than 30d
+mlflow gc --workspace research --older-than 7d
+mlflow gc --all-workspaces --older-than 30d
 ```
 
 Supply `--run-ids`, `--experiment-ids`, and `--logged-model-ids` to narrow each resource category. By default, each category selects all soft-deleted records in the chosen workspace. Use `--jobs` to clean finalized prompt-optimization jobs or `--job-ids` to select specific jobs; job IDs enable job cleanup on their own. Age and ID filters apply together. Completed, failed, and canceled job records are eligible, and their tracking runs remain available. `--older-than` accepts combined day, hour, minute, and second durations such as `1d2h3m`, and the command reports cleanup totals for each workspace.
@@ -1394,7 +1394,7 @@ The default template is a useful starting point for a custom view:
 Run MLflow's stdio MCP server to search and manage traces, scorer records, experiments, and runs:
 
 ```sh
-mlflow-ts mcp run
+mlflow mcp run
 ```
 
 The server reads `MLFLOW_TRACKING_URI`, `MLFLOW_TRACKING_TOKEN`, `MLFLOW_TRACKING_USERNAME`, `MLFLOW_TRACKING_PASSWORD`, and `MLFLOW_WORKSPACE`. Set `MLFLOW_EXPERIMENT_ID` as the default experiment for tools that operate on one experiment. The default `MLFLOW_MCP_TOOLS=genai` exposes all four tool groups; set a comma-separated list such as `traces,experiments` to choose groups.
@@ -1783,7 +1783,7 @@ const server = createMlflowServer({ promptOptimizer });
 For a standalone server process, load the adapter module from the command line or the `MLFLOW_PROMPT_OPTIMIZER_MODULE` environment variable. The module can export the optimizer as its default export or as `promptOptimizer`:
 
 ```sh
-mlflow-ts server --prompt-optimizer-module ./optimizer.mjs
+mlflow server --prompt-optimizer-module ./optimizer.mjs
 ```
 
 Set `MLFLOW_PROMPT_OPTIMIZATION_CONCURRENCY` or `--prompt-optimization-concurrency` to bound parallel jobs.

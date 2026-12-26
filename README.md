@@ -10,11 +10,13 @@ client for experiments, models, and traces.
 
 ## Quick start
 
+The installed command is `mlflow`. Its aliases are `mlflow-ts` and `mlflow-typescript`.
+
 Use Node.js 22.15 or newer. Install the package and start the server:
 
 ```sh
 npm install --global mlflow-typescript
-mlflow-ts server
+mlflow server
 ```
 
 Open [http://127.0.0.1:5000](http://127.0.0.1:5000) to view experiments,

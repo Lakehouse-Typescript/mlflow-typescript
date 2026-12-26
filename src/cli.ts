@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createRequire } from "node:module";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -22,6 +23,11 @@ import type { MlflowProjectEnvironmentManager, MlflowProjectRunOptions } from ".
 import { mlflowMcpCategoriesFromEnvironment, runMlflowMcpServer } from "./mcp.js";
 import type { MlflowXFrameOptions } from "./server/security.js";
 import type { Experiment, FileInfo, MlflowPromptOptimizer, MlflowTrace, MlflowTraceEvaluationScorer, Run, RunStatus, RunTag, TraceAssessment, TraceAssessmentSourceType, TraceAssessmentValue, ViewType } from "./types.js";
+
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === "mlflow-ts" || invokedName === "mlflow-typescript"
+  ? invokedName
+  : "mlflow";
 
 interface CliOptions {
   host: string;
@@ -70,6 +76,11 @@ function loadGlobalEnvironment(args: string[]): void {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === "--version") {
+    const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
+    console.log(version);
+    return;
+  }
   loadGlobalEnvironment(args);
   if (args[0] === "demo") {
     await runDemo(args.slice(1));
@@ -289,7 +300,7 @@ async function runDatabaseCommand(args: string[]): Promise<void> {
 
   const positional = args.slice(1);
   if (positional.length > 1 || positional.some((argument) => argument.startsWith("-"))) {
-    throw new Error("Usage: mlflow-ts db upgrade [backend-store-uri]");
+    throw new Error(`Usage: ${cliName} db upgrade [backend-store-uri]`);
   }
   const configuredUri = positional[0]
     ?? process.env.MLFLOW_BACKEND_STORE_URI
@@ -304,7 +315,7 @@ async function runDatabaseCommand(args: string[]): Promise<void> {
   }
   if (requestedUri === ":memory:") throw new Error("Database upgrades require a persistent backend store URI.");
   const backendStoreUri = parseBackendStoreUri(requestedUri);
-  const temporaryDirectory = await mkdtemp(join(tmpdir(), "mlflow-ts-db-upgrade-"));
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), `${cliName}-db-upgrade-`));
   const traceArchivalConfigPath = process.env.MLFLOW_TRACE_ARCHIVAL_CONFIG;
   delete process.env.MLFLOW_TRACE_ARCHIVAL_CONFIG;
   let server: ReturnType<typeof createMlflowServer> | undefined;
@@ -351,7 +362,7 @@ function printDatabaseHelp(): void {
     "Manage the MLflow tracking database",
     "",
     "Usage:",
-    "  mlflow-ts db upgrade [backend-store-uri]",
+    `  ${cliName} db upgrade [backend-store-uri]`,
     "",
     "Commands:",
     "  upgrade    Create or upgrade the tracking database schema",
@@ -365,7 +376,7 @@ function printDatabaseUpgradeHelp(): void {
     "Upgrade the MLflow tracking database schema",
     "",
     "Usage:",
-    "  mlflow-ts db upgrade [backend-store-uri]",
+    `  ${cliName} db upgrade [backend-store-uri]`,
     "",
     "The command uses the server schema initializer and does not bind a network port.",
     "If omitted, the URI comes from MLFLOW_BACKEND_STORE_URI, MLFLOW_SERVER_DATABASE,",
@@ -398,7 +409,7 @@ function printDoctorHelp(): void {
     "Print runtime, environment, dependency, and tracking-server diagnostics",
     "",
     "Usage:",
-    "  mlflow-ts doctor [options]",
+    `  ${cliName} doctor [options]`,
     "",
     "Options:",
     "      --tracking-uri <uri>   Tracking server (default: MLFLOW_TRACKING_URI or localhost:5000)",
@@ -412,7 +423,7 @@ function printMcpHelp(): void {
     "Connect an MCP-compatible client to MLflow tracking tools",
     "",
     "Usage:",
-    "  mlflow-ts mcp run",
+    `  ${cliName} mcp run`,
     "",
     "Environment:",
     "  MLFLOW_TRACKING_URI      Tracking server URL (default: http://127.0.0.1:5000)",
@@ -587,7 +598,7 @@ function printDemoHelp(): void {
     "Start a local MLflow demo or add sample data to a tracking server",
     "",
     "Usage:",
-    "  mlflow-ts demo [options]",
+    `  ${cliName} demo [options]`,
     "",
     "Options:",
     "      --tracking-uri <uri>   Seed an existing tracking server (default: MLFLOW_TRACKING_URI or local server)",
@@ -1219,7 +1230,7 @@ function printTrackingHelp(group: TrackingGroup): void {
     "Manage MLflow " + group,
     "",
     "Usage:",
-    "  mlflow-ts " + group + " <" + commands.join("|") + "> [options]",
+    `  ${cliName} ` + group + " <" + commands.join("|") + "> [options]",
     "",
     "Set MLFLOW_TRACKING_URI to select the tracking server. MLFLOW_WORKSPACE and MLFLOW_TRACKING_* configure workspace and authentication.",
   ].join("\n") + "\n");
@@ -1497,7 +1508,7 @@ async function manageTraces(args: string[]): Promise<void> {
     const metadata = options.metadata === undefined ? undefined : parseTraceAssessmentMetadata(options.metadata);
     const source = {
       source_type: options.sourceType ?? (traceCommand === "log-feedback" ? "CODE" : "HUMAN"),
-      source_id: options.sourceId ?? process.env.MLFLOW_TRACKING_USERNAME ?? "mlflow-ts-cli",
+      source_id: options.sourceId ?? process.env.MLFLOW_TRACKING_USERNAME ?? `${cliName}-cli`,
     } satisfies { source_type: TraceAssessmentSourceType; source_id: string };
     const commonAssessment = {
       trace_id: traceId,
@@ -1894,7 +1905,7 @@ function printTraceHelp(): void {
     "Manage MLflow traces",
     "",
     "Usage:",
-    "  mlflow-ts traces <search|get|evaluate|delete|set-tag|delete-tag|log-feedback|log-expectation|get-assessment|update-assessment|delete-assessment> [options]",
+    `  ${cliName} traces <search|get|evaluate|delete|set-tag|delete-tag|log-feedback|log-expectation|get-assessment|update-assessment|delete-assessment> [options]`,
     "",
     "Set MLFLOW_TRACKING_URI to select the tracking server. MLFLOW_EXPERIMENT_ID provides the default experiment for search and delete.",
   ].join("\n") + "\n");
@@ -1972,7 +1983,7 @@ function printTraceCommandHelp(command: TraceCommand): void {
     "Manage MLflow traces",
     "",
     "Usage:",
-    "  mlflow-ts traces " + command + " [options]",
+    `  ${cliName} traces ` + command + " [options]",
     "",
     "Options:",
     ...options,
@@ -2294,10 +2305,10 @@ function printArtifactHelp(): void {
     "Manage MLflow run artifacts",
     "",
     "Usage:",
-    "  mlflow-ts artifacts list --run-id <id> [--artifact-path <path>]",
-    "  mlflow-ts artifacts download (--run-id <id> | --artifact-uri <uri>) [options]",
-    "  mlflow-ts artifacts log-artifact --run-id <id> --local-file <path> [options]",
-    "  mlflow-ts artifacts log-artifacts --run-id <id> --local-dir <path> [options]",
+    `  ${cliName} artifacts list --run-id <id> [--artifact-path <path>]`,
+    `  ${cliName} artifacts download (--run-id <id> | --artifact-uri <uri>) [options]`,
+    `  ${cliName} artifacts log-artifact --run-id <id> --local-file <path> [options]`,
+    `  ${cliName} artifacts log-artifacts --run-id <id> --local-dir <path> [options]`,
     "",
     "Set MLFLOW_TRACKING_URI to choose a tracking server. Workspace and authentication settings are read from MLFLOW_WORKSPACE and MLFLOW_TRACKING_* environment variables.",
   ].join("\n") + "\n");
@@ -2469,7 +2480,7 @@ function printGarbageCollectionHelp(): void {
     "Permanently remove soft-deleted MLflow resources and their artifacts",
     "",
     "Usage:",
-    "  mlflow-ts gc [options]",
+    `  ${cliName} gc [options]`,
     "",
     "Options:",
     "  --backend-store-uri <URI>  SQLite path or database URI (default: ./mlflow.db)",
@@ -2612,7 +2623,7 @@ function printProjectRunHelp(): void {
     "Run a local or Git MLflow Project",
     "",
     "Usage:",
-    "  mlflow-ts run <project-uri> [options]",
+    `  ${cliName} run <project-uri> [options]`,
     "",
     "Options:",
     "  -e, --entry-point <name>       Project entry point (default: main)",
@@ -2668,7 +2679,7 @@ function printFileStoreMigrationHelp(): void {
     "Migrate MLflow FileStore metadata into SQLite",
     "",
     "Usage:",
-    "  mlflow-ts migrate-filestore --source <mlruns-directory> --target <SQLite-path-or-URI>",
+    `  ${cliName} migrate-filestore --source <mlruns-directory> --target <SQLite-path-or-URI>`,
     "",
     "Options:",
     "  --source <path>      FileStore root, or its parent directory containing mlruns/",
@@ -3069,23 +3080,26 @@ function parseArguments(args: string[]): CliOptions {
       options.disableSecurityMiddleware = true;
       continue;
     }
-    const value = args[index + 1];
-    if (value === undefined || value.startsWith("--")) throw new Error(`Expected a value after ${argument}.`);
-    index += 1;
+    const readValue = (): string => {
+      const value = args[++index];
+      if (value === undefined || value.startsWith("--")) throw new Error(`Expected a value after ${argument}.`);
+      return value;
+    };
 
-    if (argument === "--host") options.host = value;
-    else if (argument === "--port") options.port = parsePort(value);
-    else if (argument === "--allowed-hosts") options.allowedHosts = parseSecurityList(value, argument) ?? [];
-    else if (argument === "--cors-allowed-origins") options.corsAllowedOrigins = parseSecurityList(value, argument) ?? [];
-    else if (argument === "--x-frame-options") options.xFrameOptions = parseXFrameOptions(value);
-    else if (argument === "--database") options.backendStoreUri = parseDatabasePath(value);
-    else if (argument === "--backend-store-uri") options.backendStoreUri = parseBackendStoreUri(value);
-    else if (argument === "--artifact-root" || argument === "--default-artifact-root") options.artifactRoot = resolve(value);
-    else if (argument === "--artifacts-destination") options.artifactsDestination = value;
-    else if (argument === "--trace-archival-config") options.traceArchivalConfigPath = value;
-    else if (argument === "--prompt-optimizer-module") options.promptOptimizerModule = value;
-    else if (argument === "--prompt-optimization-concurrency") options.promptOptimizationConcurrency = parseConcurrency(value);
-    else throw new Error(`Unknown option '${argument}'.`);
+    if (argument === "--host") options.host = readValue();
+    else if (argument === "--port") options.port = parsePort(readValue());
+    else if (argument === "--allowed-hosts") options.allowedHosts = parseSecurityList(readValue(), argument) ?? [];
+    else if (argument === "--cors-allowed-origins") options.corsAllowedOrigins = parseSecurityList(readValue(), argument) ?? [];
+    else if (argument === "--x-frame-options") options.xFrameOptions = parseXFrameOptions(readValue());
+    else if (argument === "--database") options.backendStoreUri = parseDatabasePath(readValue());
+    else if (argument === "--backend-store-uri") options.backendStoreUri = parseBackendStoreUri(readValue());
+    else if (argument === "--artifact-root" || argument === "--default-artifact-root") options.artifactRoot = resolve(readValue());
+    else if (argument === "--artifacts-destination") options.artifactsDestination = readValue();
+    else if (argument === "--trace-archival-config") options.traceArchivalConfigPath = readValue();
+    else if (argument === "--prompt-optimizer-module") options.promptOptimizerModule = readValue();
+    else if (argument === "--prompt-optimization-concurrency") options.promptOptimizationConcurrency = parseConcurrency(readValue());
+    else if (!argument.startsWith("-")) throw new Error(`Unknown command '${argument}'. Run ${cliName} --help for usage.`);
+    else throw new Error(`Unknown option '${argument}'. Run ${cliName} --help for usage.`);
   }
 
   const auth = serverAuthenticationFromEnvironment();
@@ -3163,24 +3177,24 @@ function printHelp(): void {
     "MLflow TypeScript platform",
     "",
     "Usage:",
-    "  mlflow-ts server [options]",
-    "  mlflow-ts demo [options]",
-    "  mlflow-ts doctor [options]",
-    "  mlflow-ts mcp run",
-    "  mlflow-ts db upgrade [backend-store-uri]",
-    "  mlflow-ts run <project-uri> [options]",
-    "  mlflow-ts gc [options]",
-    "  mlflow-ts experiments <create|csv|search|get|rename|update|delete|restore> [options]",
-    "  mlflow-ts runs <create|list|describe|link-traces|delete|restore> [options]",
-    "  mlflow-ts traces <search|get|evaluate|delete|set-tag|delete-tag|log-feedback|log-expectation|get-assessment|update-assessment|delete-assessment> [options]",
-    "  mlflow-ts artifacts <list|download|log-artifact|log-artifacts> [options]",
-    "  mlflow-ts migrate-filestore --source <mlruns-directory> --target <SQLite-path-or-URI>",
-    "  mlflow-ts models serve --model <URI> [options]",
-    "  mlflow-ts models predict --model <URI> [options]",
-    "  mlflow-ts models prepare-env --model <URI> [options]",
-    "  mlflow-ts models build-docker --name <image> [options]",
-    "  mlflow-ts models generate-dockerfile --output-directory <path> [options]",
-    "  mlflow-ts models update-pip-requirements --model-uri <URI> {add|remove} [requirements...]",
+    `  ${cliName} server [options]`,
+    `  ${cliName} demo [options]`,
+    `  ${cliName} doctor [options]`,
+    `  ${cliName} mcp run`,
+    `  ${cliName} db upgrade [backend-store-uri]`,
+    `  ${cliName} run <project-uri> [options]`,
+    `  ${cliName} gc [options]`,
+    `  ${cliName} experiments <create|csv|search|get|rename|update|delete|restore> [options]`,
+    `  ${cliName} runs <create|list|describe|link-traces|delete|restore> [options]`,
+    `  ${cliName} traces <search|get|evaluate|delete|set-tag|delete-tag|log-feedback|log-expectation|get-assessment|update-assessment|delete-assessment> [options]`,
+    `  ${cliName} artifacts <list|download|log-artifact|log-artifacts> [options]`,
+    `  ${cliName} migrate-filestore --source <mlruns-directory> --target <SQLite-path-or-URI>`,
+    `  ${cliName} models serve --model <URI> [options]`,
+    `  ${cliName} models predict --model <URI> [options]`,
+    `  ${cliName} models prepare-env --model <URI> [options]`,
+    `  ${cliName} models build-docker --name <image> [options]`,
+    `  ${cliName} models generate-dockerfile --output-directory <path> [options]`,
+    `  ${cliName} models update-pip-requirements --model-uri <URI> {add|remove} [requirements...]`,
     "",
     "Options:",
     "      --env-file <path>                Load environment variables before the command",
@@ -3232,6 +3246,10 @@ function printHelp(): void {
     "  MLFLOW_GATEWAY_API_BASE_ALLOWED_SCHEMES   Allowed custom URL schemes (default: https)",
     "  MLFLOW_PROMPT_OPTIMIZER_MODULE            Optimizer module path or package name",
     "  MLFLOW_PROMPT_OPTIMIZATION_CONCURRENCY    Maximum concurrent optimization jobs",
+    "",
+    "Options:",
+    "  -h, --help  Show this help",
+    "  --version   Print the version",
   ].join("\n") + "\n");
 }
 
@@ -3240,14 +3258,14 @@ function printModelsHelp(): void {
     "Manage, serve, and prepare MLflow models",
     "",
     "Usage:",
-    "  mlflow-ts models serve --model <URI> [options]",
-    "  mlflow-ts models predict --model <URI> [options]",
-    "  mlflow-ts models prepare-env --model <URI> [options]",
-    "  mlflow-ts models build-docker --name <image> [options]",
-    "  mlflow-ts models generate-dockerfile --output-directory <path> [options]",
-    "  mlflow-ts models update-pip-requirements --model-uri <URI> {add|remove} [requirements...]",
+    `  ${cliName} models serve --model <URI> [options]`,
+    `  ${cliName} models predict --model <URI> [options]`,
+    `  ${cliName} models prepare-env --model <URI> [options]`,
+    `  ${cliName} models build-docker --name <image> [options]`,
+    `  ${cliName} models generate-dockerfile --output-directory <path> [options]`,
+    `  ${cliName} models update-pip-requirements --model-uri <URI> {add|remove} [requirements...]`,
     "",
-    "Run 'mlflow-ts models <command> --help' for command options.",
+    `Run '${cliName} models <command> --help' for command options.`,
   ].join("\n") + "\n");
 }
 
@@ -3256,7 +3274,7 @@ function printModelPrepareEnvironmentHelp(): void {
     "Prepare a Python MLflow model environment",
     "",
     "Usage:",
-    "  mlflow-ts models prepare-env --model <URI> [options]",
+    `  ${cliName} models prepare-env --model <URI> [options]`,
     "",
     "Options:",
     "  -m, --model <URI>        Local path, runs:/ URI, or remote MLflow model URI",
@@ -3271,7 +3289,7 @@ function printModelServeHelp(): void {
     "Serve an MLflow model directory or URI",
     "",
     "Usage:",
-    "  mlflow-ts models serve --model <URI> [options]",
+    `  ${cliName} models serve --model <URI> [options]`,
     "",
     "Options:",
     "  -m, --model <URI>        Local path, runs:/ URI, models:/ URI, or mlflow-artifacts:/ URI",
@@ -3299,8 +3317,8 @@ function printModelDockerHelp(command: "build-docker" | "generate-dockerfile"): 
     "",
     "Usage:",
     generating
-      ? "  mlflow-ts models generate-dockerfile --output-directory <path> [options]"
-      : "  mlflow-ts models build-docker --name <image> [options]",
+      ? `  ${cliName} models generate-dockerfile --output-directory <path> [options]`
+      : `  ${cliName} models build-docker --name <image> [options]`,
     "",
     "Options:",
     "  -m, --model-uri <URI>       Local path, runs:/, models:/, or artifact URI",
@@ -3322,7 +3340,7 @@ function printModelPipRequirementsHelp(): void {
     "Add or remove Python requirements from an MLflow model",
     "",
     "Usage:",
-    "  mlflow-ts models update-pip-requirements --model-uri <URI> {add|remove} [requirements...]",
+    `  ${cliName} models update-pip-requirements --model-uri <URI> {add|remove} [requirements...]`,
     "",
     "Options:",
     "  -m, --model-uri <URI>    Local path, runs:/ URI, logged-model URI, or artifact URI",
@@ -3339,7 +3357,7 @@ function printModelPredictHelp(): void {
     "Generate predictions with an MLflow model",
     "",
     "Usage:",
-    "  mlflow-ts models predict --model <URI> [options]",
+    `  ${cliName} models predict --model <URI> [options]`,
     "",
     "Options:",
     "  -m, --model <URI>        Local path, runs:/ URI, models:/ URI, or mlflow-artifacts:/ URI",

@@ -25,7 +25,9 @@
     "node": ">=22.15.0"
   },
   "bin": {
-    "mlflow-ts": "dist/cli.js"
+    "mlflow": "dist/cli.js",
+    "mlflow-ts": "dist/cli.js",
+    "mlflow-typescript": "dist/cli.js"
   },
   "files": [
     "dist/",
