@@ -515,6 +515,8 @@ interface LoggedModelsResponse {
   next_page_token?: string;
 }
 
+export type { MlflowClientOptions } from "./types.js";
+
 export class MlflowClient {
   private readonly http: MlflowTransport;
   private readonly promptCache = new Map<string, PromptCacheEntry>();

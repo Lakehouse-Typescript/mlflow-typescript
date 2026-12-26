@@ -25,6 +25,18 @@ To run from a checkout, use `npm install`, `npm run build`, and `npm start`.
 The [user guide](docs/guide.md) covers database setup, artifact stores,
 projects, client tracking, model serving, tracing, and evaluation workflows.
 
+## Client only
+
+For scripts that connect to a tracking server, import the client directly.
+This entry point skips initialization of the HTTP server and artifact stores.
+
+```ts
+import { MlflowClient } from "mlflow-typescript/client";
+
+const client = new MlflowClient({ trackingUri: "http://localhost:5000" });
+console.log(await client.getServerInfo());
+```
+
 ## Optional integrations
 
 Install the drivers for the features you use alongside `mlflow-typescript`. For a global CLI installation, add `--global` to the matching command.

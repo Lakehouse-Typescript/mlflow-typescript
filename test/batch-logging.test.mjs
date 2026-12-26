@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MlflowClient } from "../dist/client.js";
+import { MlflowClient } from "mlflow-typescript/client";
 
 test("large log batches are split sequentially by count and UTF-8 size", async () => {
   const requests = [];
