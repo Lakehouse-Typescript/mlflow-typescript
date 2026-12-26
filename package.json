@@ -1,6 +1,6 @@
 {
   "name": "mlflow-typescript",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Track machine learning experiments, manage models, and inspect traces with an MLflow server and TypeScript client.",
   "repository": {
     "type": "git",
