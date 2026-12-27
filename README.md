@@ -39,6 +39,12 @@ const client = new MlflowClient({ trackingUri: "http://127.0.0.1:5000" });
 console.log(await client.getServerInfo());
 ```
 
+For a training loop, send a group of samples with
+`await client.logBatch(runId, { metrics })`. The client validates the
+entries up front, then splits large requests by entry count and UTF-8
+size. Chunks run in order. If a later request fails, check which steps
+reached the server before retrying the batch.
+
 ## Optional integrations
 
 Install the drivers for the features you use alongside `mlflow-typescript`. For a global CLI installation, add `--global` to the matching command.

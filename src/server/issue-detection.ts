@@ -319,7 +319,10 @@ export class MlflowIssueDetectionService {
     for (const finding of findings) {
       if (signal.aborted || !(await this.store.ownsIssueDetectionRun(run.run_id, this.owner))) return;
       const affectedTraces = finding.traceIds.map((traceId) => traceById.get(traceId)!);
-      const lastSeenTimestamp = Math.max(...affectedTraces.map((trace) => Date.parse(trace.trace_info.request_time)));
+      let lastSeenTimestamp = -Infinity;
+      for (const trace of affectedTraces) {
+        lastSeenTimestamp = Math.max(lastSeenTimestamp, Date.parse(trace.trace_info.request_time));
+      }
       const existingIssue = finding.existingIssueId === undefined ? undefined : issueById.get(finding.existingIssueId);
       if (existingIssue === undefined) newIssueCount++;
       const issue = existingIssue === undefined

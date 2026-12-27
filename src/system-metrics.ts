@@ -74,12 +74,15 @@ export async function startSystemMetricsMonitor(
 
   try {
     const settings = getSystemMetricsSettings();
-    const previousSteps = options.resumed
-      ? options.metricHistory
-        .filter((metric) => metric.key.startsWith("system/"))
-        .map((metric) => metric.step ?? 0)
-      : [];
-    const startStep = previousSteps.length === 0 ? 0 : Math.max(...previousSteps) + 1;
+    let previousStep: number | undefined;
+    if (options.resumed) {
+      for (const metric of options.metricHistory) {
+        if (!metric.key.startsWith("system/")) continue;
+        const step = metric.step ?? 0;
+        previousStep = previousStep === undefined ? step : Math.max(previousStep, step);
+      }
+    }
+    const startStep = previousStep === undefined ? 0 : previousStep + 1;
     const systemInformation = await import("systeminformation");
     const monitor = new SystemMetricsSampler(systemInformation, settings, startStep, options.logMetrics);
     await monitor.start();
