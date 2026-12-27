@@ -216,6 +216,11 @@ export class MlflowModelServer {
     }
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   async close(): Promise<void> {
     try {
       await this.app.close();

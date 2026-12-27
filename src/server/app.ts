@@ -810,6 +810,11 @@ export class MlflowTrackingServer {
     return this.app.listen({ host: this.host, port: this.port });
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   close(): Promise<void> {
     return this.app.close();
   }

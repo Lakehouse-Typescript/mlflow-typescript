@@ -75,6 +75,14 @@ token raises `MlflowError` and a zero total skips the first request.
 
 See the [documentation index](docs/index.md) for links by task.
 
+## Resource cleanup
+
+Use `await using` with `MlflowTrackingServer` and `MlflowModelServer` to call `close()`
+on scope exit.
+
+Keep each server in scope for the lifetime of its listener. Model server cleanup also
+closes the Python runtime when configured.
+
 ## Development
 
 ```sh
