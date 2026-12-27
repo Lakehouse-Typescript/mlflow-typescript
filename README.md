@@ -91,6 +91,17 @@ npm test
 npm run typecheck
 ```
 
+### Size a logging batch
+
+Measure encoded UTF-8 bytes alongside the entry count. The logging tests
+check chunk order, validate all entries before sending and stop at the first
+failed chunk.
+
+```sh
+npm run build
+node --test test/batch-logging.test.mjs
+```
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
