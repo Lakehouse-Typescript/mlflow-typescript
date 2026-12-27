@@ -434,11 +434,13 @@ export class MlflowScorerInvocationService {
 }
 
 function aggregate(values: number[], kind: string): number {
-  const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
-  if (kind === "mean") return mean;
-  if (kind === "min") return Math.min(...values);
-  if (kind === "max") return Math.max(...values);
-  if (kind === "variance") return values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length;
+  if (kind === "min") return values.reduce((min, value) => Math.min(min, value), Infinity);
+  if (kind === "max") return values.reduce((max, value) => Math.max(max, value), -Infinity);
+  if (kind === "mean" || kind === "variance") {
+    const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+    if (kind === "mean") return mean;
+    return values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length;
+  }
   const sorted = [...values].sort((left, right) => left - right);
   const position = (sorted.length - 1) * (kind === "median" ? 0.5 : 0.9);
   const lower = Math.floor(position);

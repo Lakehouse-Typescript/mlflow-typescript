@@ -19,7 +19,9 @@ mlflow server
 
 Open [http://127.0.0.1:5000](http://127.0.0.1:5000) to view experiments,
 runs, traces, and models. By default, metadata is stored in `./mlflow.db` and
-artifacts in `./mlflow-artifacts`.
+artifacts in `./mlflow-artifacts`. From a second terminal, run
+`curl --fail http://127.0.0.1:5000/health` and look for `OK` before
+sending a training run.
 
 To run from a checkout, use `npm install`, `npm run build`, and `npm start`.
 The [user guide](docs/guide.md) covers database setup, artifact stores,
@@ -33,7 +35,7 @@ This entry point skips initialization of the HTTP server and artifact stores.
 ```ts
 import { MlflowClient } from "mlflow-typescript/client";
 
-const client = new MlflowClient({ trackingUri: "http://localhost:5000" });
+const client = new MlflowClient({ trackingUri: "http://127.0.0.1:5000" });
 console.log(await client.getServerInfo());
 ```
 
