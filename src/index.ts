@@ -418,3 +418,4 @@ export type {
   ViewType,
   MlflowClientOptions,
 } from "./types.js";
+export { isMlflowError } from "./errors.js";

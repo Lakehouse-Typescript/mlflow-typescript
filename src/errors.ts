@@ -20,3 +20,19 @@ export class MlflowError extends Error {
     this.responseBody = options.responseBody;
   }
 }
+
+/** Match MlflowError and optionally narrow its errorCode. */
+export function isMlflowError<
+  Value extends MlflowError['errorCode'],
+>(
+  error: unknown, code: Value, ...others: Value[]
+): error is MlflowError & { readonly errorCode: Value };
+export function isMlflowError(
+  error: unknown, ...codes: MlflowError['errorCode'][]
+): error is MlflowError;
+export function isMlflowError(
+  error: unknown, ...codes: MlflowError['errorCode'][]
+): error is MlflowError {
+  return error instanceof MlflowError &&
+    (codes.length === 0 || codes.includes(error.errorCode));
+}

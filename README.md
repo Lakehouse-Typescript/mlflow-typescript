@@ -83,6 +83,13 @@ on scope exit.
 Keep each server in scope for the lifetime of its listener. Model server cleanup also
 closes the Python runtime when configured.
 
+## Narrow caught errors
+
+Import `isMlflowError` from `mlflow-typescript` or `mlflow-typescript/errors`.
+`isMlflowError(error, 'RESOURCE_DOES_NOT_EXIST')` narrows `error.errorCode` to
+`'RESOURCE_DOES_NOT_EXIST'`. Pass several values to match any of them, or just
+`error` to match the class.
+
 ## Development
 
 ```sh

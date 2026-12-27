@@ -9,3 +9,4 @@ export {
   MlflowServiceError,
   UnsupportedTraceArchiveError,
 } from './error-definitions.js';
+export { isMlflowError } from './errors.js';
