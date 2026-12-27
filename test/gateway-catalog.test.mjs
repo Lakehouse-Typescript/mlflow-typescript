@@ -118,3 +118,16 @@ test("Catalog conversion matches the Python reference", { skip: !process.env.MLF
     { env: { ...process.env, MLFLOW_DISABLE_AGENT_HINT: "1" } });
   assert.deepEqual(await listGatewayModels("openai"), JSON.parse(stdout.trim().split("\n").at(-1)));
 });
+
+test("catalog reads release response bodies on success and failed downloads", async (context) => {
+  const { readCatalogFile } = await import("../dist/server/catalog-file.js");
+  let canceled = 0;
+  const ok = Response.json(fixture);
+  const failed = new Response(new ReadableStream({ cancel() { canceled++; } }), { status: 503 });
+  const response = [ok, failed];
+  context.mock.method(globalThis, "fetch", async () => response.shift());
+  assert.deepEqual(await readCatalogFile("https://catalog.example", "openai"), fixture);
+  assert.equal(ok.body.locked, false);
+  assert.equal(await readCatalogFile("https://catalog.example", "openai"), undefined);
+  assert.equal(canceled, 1);
+});

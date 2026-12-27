@@ -38,6 +38,8 @@
     "ROADMAP.md",
     "LICENSE"
   ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     "./client": {
       "types": "./dist/client.d.ts",
@@ -50,7 +52,8 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "scripts": {
     "prepack": "npm run build -- --sourceMap false --declarationMap false",

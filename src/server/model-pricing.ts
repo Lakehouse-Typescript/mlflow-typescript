@@ -1,7 +1,5 @@
 import { readFileSync } from "node:fs";
-import { readFile as readFileAsync, stat } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { readCatalogFile } from "./catalog-file.js";
 
 const defaultCatalog = "https://github.com/mlflow/mlflow/releases/download/model-catalog%2Flatest";
 const priceKeys = ["input_per_million_tokens", "output_per_million_tokens", "cache_read_per_million_tokens", "cache_write_per_million_tokens", "cache_write_1hr_per_million_tokens"] as const;
@@ -124,29 +122,6 @@ export class ModelPriceCatalog {
   }
 
   private async readProvider(uri: string, provider: string): Promise<ProviderCatalog | undefined> {
-    try {
-      const base = new URL(uri);
-      let content: string;
-      if (base.protocol === "file:") {
-        const path = join(fileURLToPath(base), `${provider}.json`);
-        if ((await stat(path)).size > 16 * 1024 * 1024) return undefined;
-        content = await readFileAsync(path, "utf8");
-      } else if (base.protocol === "https:" || base.protocol === "http:") {
-        const response = await fetch(`${uri.replace(/\/+$/, "")}/${provider}.json`, { signal: AbortSignal.timeout(5000) });
-        if (!response.ok || response.body === null) return undefined;
-        const reader = response.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let size = 0;
-        for (;;) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          size += chunk.value.byteLength;
-          if (size > 16 * 1024 * 1024) { await reader.cancel(); return undefined; }
-          chunks.push(chunk.value);
-        }
-        content = Buffer.concat(chunks).toString("utf8");
-      } else return undefined;
-      return catalogRates(JSON.parse(content) as unknown);
-    } catch { return undefined; }
+    return catalogRates(await readCatalogFile(uri, provider));
   }
 }

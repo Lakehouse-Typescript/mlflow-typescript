@@ -1,7 +1,5 @@
 import { readFileSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { readCatalogFile } from "./catalog-file.js";
 import type { MlflowGatewayModelInfo, MlflowGatewayProviderConfig } from "../types.js";
 import { invalidParameter } from "./service-error.js";
 
@@ -145,32 +143,4 @@ async function loadRemoteCatalog(uri: string, source: string): Promise<unknown> 
   const result = await value;
   if (result === undefined) entry.expires = Date.now() + Math.min(ttl, 60000);
   return result;
-}
-
-async function readCatalogFile(uri: string, source: string): Promise<unknown> {
-  try {
-    const base = new URL(uri);
-    let content: string;
-    if (base.protocol === "file:") {
-      const path = join(fileURLToPath(base), `${source}.json`);
-      if ((await stat(path)).size > 16 * 1024 * 1024) return undefined;
-      content = await readFile(path, "utf8");
-    } else if (base.protocol === "http:" || base.protocol === "https:") {
-      const response = await fetch(`${uri.replace(/\/+$/, "")}/${source}.json`, { signal: AbortSignal.timeout(5000) });
-      if (!response.ok || response.body === null) return undefined;
-      const reader = response.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        size += chunk.value.byteLength;
-        if (size > 16 * 1024 * 1024) { await reader.cancel(); return undefined; }
-        chunks.push(chunk.value);
-      }
-      content = Buffer.concat(chunks).toString("utf8");
-    } else return undefined;
-    const value: unknown = JSON.parse(content);
-    return isRecord(value) && isRecord(value.models) ? value : undefined;
-  } catch { return undefined; }
 }

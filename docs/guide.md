@@ -815,7 +815,9 @@ Discover providers, model capabilities, pricing, and authentication fields with 
 
 Use `getJob(jobId)` and `cancelJob(jobId)` to read or cancel a prompt optimization job through MLflow's generic job API. The response includes status, progress, and the completed result.
 
-Set model pricing in USD per token when creating or updating a Gateway model definition. Use the provider's current rates for the configured model. Input and output rates are required for budget enforcement; cache read and cache creation rates can be set separately. A `REJECT` policy blocks later requests after the current spend exceeds its limit. If an affected model has no input or output rate, the server rejects the request before calling the provider. If a successful provider response omits token usage, later requests stay paused for that budget window because spend cannot be measured.
+Set Gateway model prices in USD per token when creating or updating a model definition. Use the provider’s current rates. Budget enforcement requires both input and output rates. You can also set separate rates for cache reads and cache creation.
+
+A `REJECT` policy blocks subsequent requests once spending exceeds the limit. The server checks both required rates before calling the provider and rejects requests if either is absent. When a successful response omits usage, spending becomes uncertain, so subsequent requests stay paused for the rest of that budget window.
 
 Create a monthly endpoint budget with an alert or hard limit:
 
@@ -1132,7 +1134,9 @@ await client.withRun(experimentId, {
 });
 ```
 
-Set `description` in `WithRunOptions` to store run notes under `mlflow.note.content`; an explicit tag with that key cannot be combined with `description`. An explicit `parentRunId` must identify a `RUNNING` run in the same experiment. Resume an existing run by passing `{ runId }` in `WithRunOptions`, or set `MLFLOW_RUN_ID` to resume it in the next top-level `withRun` call. The environment variable is cleared when consumed. Nested `withRun` calls use the active run as their parent. Resumed runs keep their experiment and logged data; a supplied `runName` updates the name, and supplied tags update matching keys. The status returns to `RUNNING` and the previous end time is cleared.
+Use either `description` in `WithRunOptions` or the `mlflow.note.content` tag for run notes. Supply just one of the two. An explicit `parentRunId` must identify a `RUNNING` run in the same experiment. Nested `withRun` calls use the active run as their parent.
+
+To resume a run, pass `{ runId }` in `WithRunOptions` or set `MLFLOW_RUN_ID` for the next top-level `withRun` call. The client clears the environment variable after using it. A resumed run keeps its experiment and logged data, returns to `RUNNING` and clears its previous end time. A supplied `runName` updates the name, and supplied tags update the corresponding keys.
 
 `setExperiment({ experimentId })` selects an existing experiment for the client; `setExperiment({ experimentName })` finds or creates one. `withRun(work)` uses that active selection, then `MLFLOW_EXPERIMENT_NAME`, `MLFLOW_EXPERIMENT_ID`, or the default experiment (`0`). If both environment variables are set, `MLFLOW_EXPERIMENT_NAME` takes precedence. An explicit experiment ID in `withRun` takes precedence.
 
@@ -1874,7 +1878,9 @@ const response = await openai.chat.completions.create({
 });
 ```
 
-The adapter records request and response content, model names, token usage, and failed calls. It wraps async streams as they are consumed; the trace is exported when iteration completes or the consumer cancels. Stream event capture is capped at 10,000 events by default; set `maxStreamEvents` to adjust the cap. Set `captureInputs: false` or `captureOutputs: false` to omit content from traces. Token usage, including cached tokens, remains available for cost reporting. Trace export errors do not replace successful OpenAI results unless `failOnExportError: true` is set.
+The adapter records request and response content, model names, token usage and calls that raise errors. It captures async events as you consume the stream and exports the trace when iteration finishes or you cancel. Set `maxStreamEvents` to adjust the default limit of 10,000 events.
+
+Set `captureInputs: false` or `captureOutputs: false` to omit content from traces while keeping token usage, including cached tokens, available for cost reporting. Successful OpenAI results take priority over trace export errors by default. Set `failOnExportError: true` to surface an export error to the caller in that case.
 
 The standalone helper is also exported for applications that prefer functional composition:
 

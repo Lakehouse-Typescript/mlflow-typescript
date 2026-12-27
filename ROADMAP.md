@@ -24,7 +24,7 @@
 - [x] Top-level asynchronous fluent API for tracking configuration, experiment selection, active-run workflows, metrics, params, tags, and artifacts.
 - [x] Fluent `startRun` and `endRun` lifecycle with async-local active-run state, nested parent restoration, and system-metric monitor cleanup.
 - [x] Retrieve the active run or the latest completed run from the current async context.
-- [x] Match MLflow fluent logging by starting an active run automatically when a logging call does not supply a run ID.
+- [x] Start an active run automatically when a fluent logging call omits the run ID, matching MLflow.
 - [x] Expose fluent experiment and run searches with active/default selection, experiment IDs or names, and all-experiment pagination.
 - [x] Expose fluent soft deletion and restoration for runs and experiments.
 - [x] Expose fluent single, batch, and delete operations for active experiment tags.
@@ -71,10 +71,10 @@
 - [x] Include empty run input and output containers in run responses.
 - [x] Match MLflow's plain-text `OK` response from `/health`.
 - [x] Order metric history ties by value after timestamp and step.
-- [x] Match MLflow experiment search default ordering and avoid duplicate experiment ID tie-breakers.
+- [x] Match the default ordering of MLflow experiment searches and use the experiment ID once as a tie-breaker.
 - [x] Match MLflow's ProtoJSON handling for NaN and infinite metric values.
 - [x] Match MLflow IN and NOT IN filters for experiment IDs, run IDs, and model-version names.
-- [x] Match MLflow IS NULL and IS NOT NULL filters for run params/tags and experiment tags.
+- [x] Match MLflow `IS NULL` and `IS NOT NULL` filters for run parameters, run tags and experiment tags.
 - [x] Match MLflow model-version search aliases for `source_path` and `version_number`, with version-number ordering.
 - [x] AI Gateway REST resources for encrypted secrets, model definitions, endpoints, tags, endpoint bindings, traffic routing, and sequential fallback.
 - [x] OpenAI-compatible Gateway invocations, OpenAI and Anthropic passthrough routes, and trace-based usage tracking.
