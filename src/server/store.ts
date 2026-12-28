@@ -2741,35 +2741,55 @@ export class MlflowStore {
     return await (this.toRun(row));
   }
 
-  async logInputs(runId: string, datasets: DatasetInput[], models: ModelInput[]): Promise<void> {
-    await (this.ensureRunWritable(runId));
-    const existing = await (this.db.prepare("SELECT inputs_json, outputs_json FROM run_io WHERE run_id = ?")
-      .get(runId)) as { inputs_json: string; outputs_json: string } | undefined;
-    const current: RunInputs = existing === undefined
-      ? { dataset_inputs: [], model_inputs: [] }
-      : JSON.parse(existing.inputs_json) as RunInputs;
-    const datasetKeys = new Set(current.dataset_inputs.map((input) => `${input.dataset.name}\0${input.dataset.digest}`));
-    for (const input of datasets) {
-      if (input.dataset.name.length === 0 || input.dataset.digest.length === 0 || input.dataset.source_type.length === 0 || input.dataset.source.length === 0) {
-        throw invalidParameter("Dataset inputs require name, digest, source_type, and source.");
+  private async updateRunIO(
+    runId: string,
+    column: "inputs_json" | "outputs_json",
+    merge: (previous: string | undefined) => string,
+  ): Promise<void> {
+    await this.db.transaction(async () => {
+      // Lock the parent run even on the first write, when no run_io row exists yet.
+      if (this.db.dialect !== "sqlite") {
+        await this.db.prepare("SELECT run_id FROM runs WHERE run_id = ? FOR UPDATE").get(runId);
       }
-      const key = `${input.dataset.name}\0${input.dataset.digest}`;
-      if (datasetKeys.has(key)) continue;
-      datasetKeys.add(key);
-      current.dataset_inputs.push(input);
-    }
-    const modelKeys = new Set(current.model_inputs.map((input) => input.model_id));
-    for (const input of models) {
-      if (input.model_id.length === 0) throw invalidParameter("Model inputs require a model_id.");
-      if (modelKeys.has(input.model_id)) continue;
-      modelKeys.add(input.model_id);
-      current.model_inputs.push(input);
-    }
-    const outputs = existing?.outputs_json ?? JSON.stringify({ model_outputs: [] });
-    await (this.db.prepare(`
-      INSERT INTO run_io (run_id, inputs_json, outputs_json) VALUES (?, ?, ?)
-      ON CONFLICT(run_id) DO UPDATE SET inputs_json = excluded.inputs_json
-    `).run(runId, JSON.stringify(current), outputs));
+      await this.ensureRunWritable(runId);
+      const existing = await this.db.prepare(`SELECT ${column} AS payload FROM run_io WHERE run_id = ?`)
+        .get<{ payload: string }>(runId);
+      const updated = merge(existing?.payload);
+      await this.db.prepare(`
+        INSERT INTO run_io (run_id, inputs_json, outputs_json) VALUES (?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET ${column} = excluded.${column}
+      `).run(
+        runId,
+        column === "inputs_json" ? updated : JSON.stringify({ dataset_inputs: [], model_inputs: [] }),
+        column === "outputs_json" ? updated : JSON.stringify({ model_outputs: [] }),
+      );
+    })();
+  }
+
+  async logInputs(runId: string, datasets: DatasetInput[], models: ModelInput[]): Promise<void> {
+    await this.updateRunIO(runId, "inputs_json", (previous) => {
+      const current: RunInputs = previous === undefined
+        ? { dataset_inputs: [], model_inputs: [] }
+        : JSON.parse(previous) as RunInputs;
+      const datasetKeys = new Set(current.dataset_inputs.map((input) => `${input.dataset.name}\0${input.dataset.digest}`));
+      for (const input of datasets) {
+        if (input.dataset.name.length === 0 || input.dataset.digest.length === 0 || input.dataset.source_type.length === 0 || input.dataset.source.length === 0) {
+          throw invalidParameter("Dataset inputs require name, digest, source_type, and source.");
+        }
+        const key = `${input.dataset.name}\0${input.dataset.digest}`;
+        if (datasetKeys.has(key)) continue;
+        datasetKeys.add(key);
+        current.dataset_inputs.push(input);
+      }
+      const modelKeys = new Set(current.model_inputs.map((input) => input.model_id));
+      for (const input of models) {
+        if (input.model_id.length === 0) throw invalidParameter("Model inputs require a model_id.");
+        if (modelKeys.has(input.model_id)) continue;
+        modelKeys.add(input.model_id);
+        current.model_inputs.push(input);
+      }
+      return JSON.stringify(current);
+    });
   }
 
   async searchDatasets(experimentIds: string[]): Promise<DatasetSummary[]> {
@@ -2809,23 +2829,18 @@ export class MlflowStore {
   }
 
   async logOutputs(runId: string, models: ModelOutput[]): Promise<void> {
-    await (this.ensureRunWritable(runId));
-    const existing = await (this.db.prepare("SELECT inputs_json, outputs_json FROM run_io WHERE run_id = ?")
-      .get(runId)) as { inputs_json: string; outputs_json: string } | undefined;
-    const inputs = existing?.inputs_json ?? JSON.stringify({ dataset_inputs: [], model_inputs: [] });
-    const outputs: RunOutputs = existing === undefined
-      ? { model_outputs: [] }
-      : JSON.parse(existing.outputs_json) as RunOutputs;
-    const outputByModelAndStep = new Map(outputs.model_outputs.map((output) => [`${output.model_id}\0${output.step}`, output]));
-    for (const model of models) {
-      if (model.model_id.length === 0 || !Number.isSafeInteger(model.step)) throw invalidParameter("Model outputs require a model_id and integer step.");
-      outputByModelAndStep.set(`${model.model_id}\0${model.step}`, model);
-    }
-    outputs.model_outputs = [...outputByModelAndStep.values()];
-    await (this.db.prepare(`
-      INSERT INTO run_io (run_id, inputs_json, outputs_json) VALUES (?, ?, ?)
-      ON CONFLICT(run_id) DO UPDATE SET outputs_json = excluded.outputs_json
-    `).run(runId, inputs, JSON.stringify(outputs)));
+    await this.updateRunIO(runId, "outputs_json", (previous) => {
+      const outputs: RunOutputs = previous === undefined
+        ? { model_outputs: [] }
+        : JSON.parse(previous) as RunOutputs;
+      const outputByModelAndStep = new Map(outputs.model_outputs.map((output) => [`${output.model_id}\0${output.step}`, output]));
+      for (const model of models) {
+        if (model.model_id.length === 0 || !Number.isSafeInteger(model.step)) throw invalidParameter("Model outputs require a model_id and integer step.");
+        outputByModelAndStep.set(`${model.model_id}\0${model.step}`, model);
+      }
+      outputs.model_outputs = [...outputByModelAndStep.values()];
+      return JSON.stringify(outputs);
+    });
   }
 
   async findRunIdByArtifactUri(artifactUri: string): Promise<string | undefined> {
