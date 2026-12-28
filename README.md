@@ -2,7 +2,7 @@
 
 Log training runs, compare metrics and inspect traces in the MLflow web UI. The TypeScript client can connect to the local tracking server or an existing installation.
 
-Node.js 22.15+ · [`mlflow-typescript` on npm](https://www.npmjs.com/package/mlflow-typescript) · [Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`mlflow-typescript` on npm](https://www.npmjs.com/package/mlflow-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -15,7 +15,9 @@ mlflow server
 
 Open the [tracking UI](http://127.0.0.1:5000) and run `curl http://127.0.0.1:5000/health` in another terminal. Expect `OK`. Metadata lives in `./mlflow.db` and artifacts in `./mlflow-artifacts`. Use `mlflow server --port 5050` to select a different port.
 
-## Client only
+<a id="client-only"></a>
+
+## Connect the TypeScript client
 
 Run `npm install mlflow-typescript` in your project. With the server on port 5000, save this as `info.mjs` and run `node info.mjs` to print the server information.
 

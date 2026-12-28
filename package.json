@@ -6,7 +6,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/mlflow-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/mlflow-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/mlflow-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/mlflow-typescript/issues"
   },
@@ -35,6 +35,7 @@
     "docs/",
     "examples/",
     "README.md",
+    "FEATURES.md",
     "ROADMAP.md",
     "LICENSE"
   ],
