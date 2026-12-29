@@ -3250,6 +3250,9 @@ function printHelp(): void {
     "Options:",
     "  -h, --help  Show this help",
     "  --version   Print the version",
+    "",
+    "Example:",
+    `  ${cliName} doctor`,
   ].join("\n") + "\n");
 }
 

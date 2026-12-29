@@ -508,7 +508,7 @@ curl http://127.0.0.1:5001/invocations \
   -d '{"inputs": [[0.2], [0.8]], "params": {"threshold": 0.6}}'
 ```
 
-TypeScript flavor modules receive normalized JSON or CSV inputs and a context with their model directory, input format, optional inference parameters, and an `AbortSignal`. The signal is aborted when a client disconnects or inference reaches `MLFLOW_SCORING_SERVER_REQUEST_TIMEOUT` (60 seconds by default); `models serve --timeout <seconds>` and the SDK's `timeoutSeconds` option can set a server-specific deadline. A deadline returns MLflow's 504 timeout response. Standard `inputs`, `instances`, dataframe, and CSV requests return a `predictions` object. Requests containing `messages`, `prompt`, or `input` return the model result directly and pass signature-declared parameters through the context.
+TypeScript flavor modules receive normalized JSON, CSV or Arrow inputs and a context with their model directory, input format, optional inference parameters, and an `AbortSignal`. The signal is aborted when a client disconnects or inference reaches `MLFLOW_SCORING_SERVER_REQUEST_TIMEOUT` (60 seconds by default); `models serve --timeout <seconds>` and the SDK's `timeoutSeconds` option can set a server-specific deadline. A deadline returns MLflow's 504 timeout response. Standard `inputs`, `instances`, dataframe, and CSV requests return a `predictions` object. Requests containing `messages`, `prompt`, or `input` return the model result directly and pass signature-declared parameters through the context.
 
 When a model declares a parameter signature, serving fills in defaults, validates supplied values, and ignores undeclared parameters.
 
@@ -564,6 +564,37 @@ await withRun(async () => {
   console.log(model.info.registrations);
 });
 ```
+
+#### Arrow predictions
+
+Install `arrow-typescript` alongside `mlflow-typescript` to send [Arrow IPC](https://arrow.apache.org/docs/format/Columnar.html#serialization-and-interprocess-communication-ipc) to a TypeScript model. The `mlflow-typescript/arrow` entry accepts a `Table` or a single `RecordBatch` and the full inference URL.
+
+```ts
+import { tableFromArrays } from "arrow-typescript";
+import { invokeArrow } from "mlflow-typescript/arrow";
+
+const input = tableFromArrays({ id: [9007199254740993n], distance: [9.5] });
+const reply = await invokeArrow("http://127.0.0.1:5001/invocations", input, {
+  format: "stream",
+  signal: AbortSignal.timeout(10_000),
+});
+if (reply.format === "json") console.log(reply.predictions);
+else console.table(reply.predictions.toArray());
+```
+
+The TypeScript flavor receives a `Table`, `context.inputFormat === "arrow"` and the signature's default parameters. A predictor can return a `Table` or `RecordBatch` to send Arrow back in the request format. Ordinary JavaScript predictions use the standard JSON envelope. For example, this entry point returns two columns and keeps every ID exact.
+
+```js
+export function predict(table) {
+  return table.select(["id", "distance"]);
+}
+```
+
+For direct HTTP requests use `application/vnd.apache.arrow.stream` or `application/vnd.apache.arrow.file`. The server buffers each request up to `bodyLimit` and applies that limit to each decoded batch. Send bounded batches for large datasets. The client also accepts `headers` and Arrow writer options in `ipc`. HTTP errors preserve the status, error code and response body on `MlflowError`.
+
+Named column signatures select fields in signature order. Use signed Arrow integers up to 32 bits for `integer`, `int64` for `long`, and finite numeric columns for `float` and `double`. Boolean, string, datetime and binary signatures accept their corresponding Arrow types. Use `any` to pass a nested field through to the model. Tensor signatures use the JSON path.
+
+For registered models with application dependencies, pass an existing project directory as `modelDownloadRoot` to `createMlflowModelServer`. Each download has its own temporary subdirectory, so model imports can resolve the project's installed packages. Closing the server removes that copy. The default parent is the system temporary directory.
 
 ## Protect the tracking server
 
@@ -1191,7 +1222,9 @@ await client.exportTraces(
 
 OpenTelemetry exporters can send trace batches to the same endpoint using the `x-mlflow-experiment-id` header. The server stores each accepted batch in the tracking database.
 
-OpenTelemetry GenAI spans that include the opt-in `gen_ai.input.messages` and `gen_ai.output.messages` attributes display those values in the trace request and response previews. Standard operation names identify chat, agent, embedding, tool, and LLM spans. GenAI token usage is available to trace metrics, including for telemetry from the Vercel AI SDK.
+Trace previews use the root span’s `mlflow.spanInputs` and `mlflow.spanOutputs` when supplied. For OpenTelemetry GenAI spans, opt in with `gen_ai.input.messages` and `gen_ai.output.messages`. MLflow selects the earliest input and latest output by span start time, then span ID, even when spans arrive in separate batches. Repeated span IDs update the existing span and its searchable attributes.
+
+A span with `gen_ai.operation.name` set to `embeddings` appears in searches for `span.type = 'EMBEDDING'` and in metrics grouped by `span_type`. Standard operation names identify chat, agent, embedding, tool, and LLM spans. GenAI token usage is available to trace metrics, including for telemetry from the Vercel AI SDK.
 
 For a Next.js app using Vercel AI SDK, configure the OTLP exporter for the tracking server and enable telemetry on generation calls:
 

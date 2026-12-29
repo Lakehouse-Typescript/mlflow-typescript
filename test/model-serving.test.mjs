@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -269,4 +269,38 @@ test("Python pyfunc models serve through the MLflow scoring runtime", {
     kind: "dict", params: { temperature: 0.2 },
   });
   assert.equal((await post(address, { inputs: [1], params: { temperature: "bad" } })).status, 400);
+});
+
+test("registered models can resolve application dependencies in an isolated download directory", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "mlflow-app-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const tracking = createMlflowServer({ port: 0, databasePath: join(root, "tracking.db"), artifactRoot: join(root, "artifacts") });
+  context.after(() => tracking.close());
+  const trackingUri = await tracking.listen();
+  const client = new MlflowClient({ trackingUri });
+  const experiment = await client.createExperiment("dependencies");
+  const modelDirectory = await modelFixture(context);
+  await writeFile(join(modelDirectory, "model.mjs"), `
+    import { score } from "local-estimator";
+    export function predict(input) { return score(input); }
+  `);
+  const logged = await client.logTypeScriptModel(experiment, { modelDirectory });
+  const options = { modelUri: `models:/${logged.info.model_id}`, trackingUri, modelDownloadRoot: root, port: 0 };
+  const downloads = async () => (await readdir(root)).filter((name) => name.startsWith("mlflow-ts-model-"));
+  await assert.rejects(createMlflowModelServer(options), /local-estimator/);
+  assert.deepEqual(await downloads(), []);
+  const dependency = join(root, "node_modules", "local-estimator");
+  await mkdir(dependency, { recursive: true });
+  await writeFile(join(dependency, "package.json"), '{"type":"module","exports":"./index.js"}');
+  await writeFile(join(dependency, "index.js"), 'export function score(x) { return x * 2; }');
+  const server = await createMlflowModelServer(options);
+  try {
+    const address = await server.listen();
+    assert.deepEqual(await (await post(address, { inputs: 21 })).json(), { predictions: 42 });
+    assert.equal((await downloads()).length, 1);
+  } finally {
+    await server.close();
+  }
+  assert.deepEqual(await downloads(), []);
+  assert.ok((await readdir(root)).includes("node_modules"));
 });

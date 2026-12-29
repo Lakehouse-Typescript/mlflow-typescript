@@ -1,25 +1,27 @@
-# MLflow TypeScript — Experiment tracking and model registry for Node.js
+# MLflow TypeScript
 
-Log training runs, compare metrics and inspect traces in the MLflow web UI. The TypeScript client can connect to the local tracking server or an existing installation.
+Track experiments and register models from Node.js. Connect the TypeScript client to your MLflow installation or start the included tracking server. In the web UI, you can compare training runs and inspect traces.
 
 Node.js 22.15+ · [`mlflow-typescript` on npm](https://www.npmjs.com/package/mlflow-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-Choose a directory for your experiments and start the tracking server.
+Start the tracking server in the directory where you want to keep your experiments.
 
 ```sh
 npm install --global mlflow-typescript
 mlflow server
 ```
 
-Open the [tracking UI](http://127.0.0.1:5000) and run `curl http://127.0.0.1:5000/health` in another terminal. Expect `OK`. Metadata lives in `./mlflow.db` and artifacts in `./mlflow-artifacts`. Use `mlflow server --port 5050` to select a different port.
+Open the [tracking UI](http://127.0.0.1:5000). To check the server from a second terminal, run `curl http://127.0.0.1:5000/health`. You should see `OK`.
+
+The server saves metadata in `./mlflow.db` and artifacts in `./mlflow-artifacts` by default. To use port 5050 instead, start it with `mlflow server --port 5050`.
 
 <a id="client-only"></a>
 
 ## Connect the TypeScript client
 
-Run `npm install mlflow-typescript` in your project. With the server on port 5000, save this as `info.mjs` and run `node info.mjs` to print the server information.
+Install the client in your project with `npm install mlflow-typescript`. With the server listening on port 5000, save this as `info.mjs` and run `node info.mjs` to print the server details.
 
 ```ts
 import { MlflowClient } from "mlflow-typescript/client";

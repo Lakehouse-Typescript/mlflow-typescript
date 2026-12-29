@@ -6,6 +6,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { parseDocument } from "yaml";
 import { MlflowClient } from "./client.js";
+import { arrowFile, arrowStream } from "./arrow-media.js";
+import { arrowInvocation } from "./model-arrow.js";
 import { applyModelInputs, parseModelInputs, type ModelInputs } from "./model-inputs.js";
 import { applyModelParameters, parseModelParameters, type ModelParameters } from "./model-parameters.js";
 import {
@@ -22,7 +24,7 @@ const inferenceBodyLimit = 100 * 1024 * 1024;
 const inferenceFormats = ["dataframe_split", "dataframe_records", "instances", "inputs"] as const;
 const unifiedLlmKeys = ["messages", "prompt", "input"] as const;
 
-export type MlflowModelInputFormat = typeof inferenceFormats[number] | "raw" | "csv";
+export type MlflowModelInputFormat = typeof inferenceFormats[number] | "raw" | "csv" | "arrow";
 
 export interface MlflowModelPredictionContext {
   modelDirectory: string;
@@ -43,6 +45,8 @@ export interface MlflowModelPredictor {
 export interface MlflowModelServerOptions {
   modelDirectory?: string;
   modelUri?: string;
+  /** Existing parent for ephemeral downloads. Use an application directory to resolve its installed model dependencies. */
+  modelDownloadRoot?: string;
   trackingUri?: string;
   token?: string;
   username?: string;
@@ -91,6 +95,11 @@ export class MlflowModelServer {
         done(null, body);
       });
     }
+    if (this.runtime.kind === "typescript") {
+      this.app.addContentTypeParser([arrowStream, arrowFile], { parseAs: "buffer" }, (_request, body, done) => {
+        done(null, body);
+      });
+    }
     this.app.addContentTypeParser("application/vnd.apache.parquet", { parseAs: "buffer" }, (_request, body, done) => {
       done(null, body);
     });
@@ -111,6 +120,7 @@ export class MlflowModelServer {
       }
 
       const contentType = normalizeInferenceContentType(request.headers["content-type"]);
+      let encodeArrow: ((result: unknown) => Uint8Array | undefined) | undefined;
       let inputs: unknown;
       let inputFormat: MlflowModelInputFormat;
       let params: Record<string, unknown> | undefined;
@@ -131,11 +141,16 @@ export class MlflowModelServer {
         if (typeof request.body !== "string") throw invalidRequest("CSV input must be UTF-8 text.");
         inputs = parseCsv(request.body);
         inputFormat = "csv";
+      } else if (contentType === arrowStream || contentType === arrowFile) {
+        const invocation = await arrowInvocation(request.body, contentType, this.runtime.inputsSchema, options.bodyLimit);
+        inputs = invocation.inputs;
+        encodeArrow = invocation.encode;
+        inputFormat = "arrow";
       } else {
-        throw unsupportedMediaType("Content-Type must be application/json or application/csv.");
+        throw unsupportedMediaType("Expected JSON, CSV or Arrow IPC content.");
       }
 
-      inputs = applyModelInputs(this.runtime.inputsSchema, inputs, inputFormat);
+      if (inputFormat !== "arrow") inputs = applyModelInputs(this.runtime.inputsSchema, inputs, inputFormat);
       params = applyModelParameters(this.runtime.parameters, params);
       const predictionController = new AbortController();
       const context: MlflowModelPredictionContext = {
@@ -174,6 +189,8 @@ export class MlflowModelServer {
           return reply.status(504).type("application/json").send("Request processing time exceeded limit");
         }
         if (result === disconnectedToken) return reply;
+        const encoded = encodeArrow?.(result);
+        if (encoded) return reply.type(contentType).send(encoded);
         const response = inputFormat === "raw" ? result : { predictions: result };
         const serialized = JSON.stringify(response);
         if (serialized === undefined) throw new Error("Model predictions must be JSON serializable.");
@@ -269,7 +286,7 @@ export class MlflowModelServer {
         } else if (!/^(runs:|models:|mlflow-artifacts:\/|s3:\/\/|gs:\/\/|wasbs:\/\/)/i.test(modelUri)) {
           modelDirectory = resolve(modelUri);
         } else {
-          temporaryModelDirectory = await mkdtemp(resolve(tmpdir(), "mlflow-ts-model-"));
+          temporaryModelDirectory = await mkdtemp(resolve(options.modelDownloadRoot ?? tmpdir(), "mlflow-ts-model-"));
           const token = options.token ?? process.env.MLFLOW_TRACKING_TOKEN;
           const username = options.username ?? process.env.MLFLOW_TRACKING_USERNAME;
           const password = options.password ?? process.env.MLFLOW_TRACKING_PASSWORD;
@@ -483,10 +500,13 @@ function parseCsv(value: string): string[][] {
 }
 
 function normalizeInferenceContentType(value: string | undefined): string {
-  if (value === undefined) throw unsupportedMediaType("Content-Type must be application/json or application/csv.");
+  if (value === undefined) throw unsupportedMediaType("Expected JSON, CSV or Arrow IPC content.");
   const [rawMediaType, ...rawParameters] = value.split(";");
   const mediaType = rawMediaType?.trim().toLowerCase() ?? "";
-  if (mediaType.length === 0) throw unsupportedMediaType("Content-Type must be application/json or application/csv.");
+  if (mediaType.length === 0) throw unsupportedMediaType("Expected JSON, CSV or Arrow IPC content.");
+  if (rawParameters.length && (mediaType === arrowFile || mediaType === arrowStream)) {
+    throw unsupportedMediaType("Arrow IPC uses a binary Content-Type without parameters.");
+  }
   let charset: string | undefined;
   for (const rawParameter of rawParameters) {
     const separator = rawParameter.indexOf("=");

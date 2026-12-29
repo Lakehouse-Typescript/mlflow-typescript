@@ -52,27 +52,36 @@ export function parseModelInputs(signature: unknown): ModelInputs | undefined {
   }) };
 }
 
+export function selectModelColumns<T extends string | number>(columns: Column[], names: T[]) {
+  const positions = new Map<string | number, number>();
+  names.forEach((name, index) => positions.set(name, index));
+  if (positions.size !== names.length) throw invalid("Input column names must be unique.");
+  return columns.flatMap((column, index) => {
+    const position = column.name === undefined ? index : positions.get(column.name);
+    if (position === undefined || position >= names.length) {
+      if (column.required) throw invalid(`Required model input '${column.name ?? index}' is missing.`);
+      return [];
+    }
+    return [{ position, column, name: names[position]! }];
+  });
+}
+
 export function applyModelInputs(schema: ModelInputs | undefined, input: unknown, format: InputFormat): unknown {
   if (schema === undefined) return input;
   if (schema.kind === "tensors") return validateTensors(schema.tensors, input, format);
   const columns = schema.columns;
   const named = columns[0]?.name !== undefined;
 
-  const project = (names: Array<string | number>, rows: unknown[][], cast = format !== "raw"): { names: Array<string | number>; rows: unknown[][] } => {
-    if (new Set(names).size !== names.length || rows.some((row) => !Array.isArray(row) || row.length !== names.length)) throw invalid();
-    const selected = columns.flatMap((column, index) => {
-      const position = named ? names.indexOf(column.name!) : index;
-      if (position < 0 || position >= names.length) {
-        if (column.required) throw invalid(`Required model input '${column.name ?? index}' is missing.`);
-        return [];
-      }
-      return [{ position, column, name: named ? column.name! : names[position]! }];
-    });
-    const projected = rows.map((row) => selected.map(({ position, column, name }) => {
-      const value = cast ? castScalarInput(row[position], column.type, format === "csv") : row[position];
-      validateModelValue(value, column.type, String(name), true);
-      return value;
-    }));
+  const convert = (value: unknown, column: Column, name: string | number) => {
+    const result = format === "raw" ? value : castScalarInput(value, column.type, format === "csv");
+    validateModelValue(result, column.type, String(name), true);
+    return result;
+  };
+  const project = (names: Array<string | number>, rows: unknown[][]): { names: Array<string | number>; rows: unknown[][] } => {
+    if (rows.some((row) => !Array.isArray(row) || row.length !== names.length)) throw invalid();
+    const selected = selectModelColumns(columns, names);
+    const projected = rows.map((row) => selected.map(({ position, column, name }) =>
+      convert(row[position], column, name)));
     return { names: selected.map((entry) => entry.name), rows: projected };
   };
 
@@ -87,13 +96,22 @@ export function applyModelInputs(schema: ModelInputs | undefined, input: unknown
   if (format === "csv") {
     if (!Array.isArray(input) || input.length === 0 || !Array.isArray(input[0])) throw invalid();
     const [header, ...rows] = input as string[][];
-    const result = project(header!, rows, true);
+    const result = project(header!, rows);
     return [result.names, ...result.rows];
   }
   if (Array.isArray(input) && input.every(record)) {
-    const names = [...new Set(input.flatMap((row) => Object.keys(row)))];
-    const result = project(names, input.map((row) => names.map((name) => Object.hasOwn(row, name) ? row[name] : null)));
-    return result.rows.map((row) => Object.fromEntries(result.names.map((name, i) => [name, row[i]])));
+    // A sparse record can introduce a column after the first row.
+    const names = new Set<string>();
+    const pending = named ? new Set(columns.map(({ name }) => name!)) : undefined;
+    for (const row of input) {
+      for (const key of Object.keys(row)) {
+        if (!pending || pending.delete(key)) names.add(key);
+      }
+      if (pending ? pending.size === 0 : names.size >= columns.length) break;
+    }
+    const selected = selectModelColumns(columns, [...names]);
+    return input.map((row) => Object.fromEntries(selected.map(({ column, name }) =>
+      [name, convert(Object.hasOwn(row, name) ? row[name] : null, column, name)])));
   }
   if (format === "inputs" && named && columns.length === 1 && Array.isArray(input)) {
     const column = columns[0]!;
@@ -109,9 +127,12 @@ export function applyModelInputs(schema: ModelInputs | undefined, input: unknown
       && names.every((name) => Array.isArray(input[name]));
     const count = columnar ? (input[names[0] ?? ""] as unknown[] | undefined)?.length ?? 0 : 1;
     if (columnar && names.some((name) => (input[name] as unknown[]).length !== count)) throw invalid();
-    const rows = Array.from({ length: count }, (_, i) => names.map((name) => columnar ? (input[name] as unknown[])[i] : input[name]));
-    const result = project(names, rows);
-    return Object.fromEntries(result.names.map((name, i) => [name, columnar ? result.rows.map((row) => row[i]) : result.rows[0]?.[i]]));
+    return Object.fromEntries(selectModelColumns(columns, names).map(({ column, name }) => {
+      const value = input[name];
+      return [name, columnar
+        ? (value as unknown[]).map((item) => convert(item, column, name))
+        : convert(value, column, name)];
+    }));
   }
   if (!Array.isArray(input)) {
     const result = project([0], [[input]]);

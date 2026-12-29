@@ -3249,16 +3249,17 @@ export class MlflowStore {
 
     const exportId = randomUUID();
     const experimentId = Number(options.experimentId);
-    const groupedSpans = new Map<string, ParsedOtlpSpan[]>();
+    const groupedSpans = new Map<string, Map<string, ParsedOtlpSpan>>();
     for (const parsed of options.spans) {
       const traceId = "tr-" + parsed.span.traceId.toLowerCase();
-      const entries = groupedSpans.get(traceId) ?? [];
-      entries.push(parsed);
+      const entries = groupedSpans.get(traceId) ?? new Map<string, ParsedOtlpSpan>();
+      // A repeated ID is an update. Index only its final value in this export.
+      entries.set(parsed.span.spanId, parsed);
       groupedSpans.set(traceId, entries);
     }
 
     // Resolve catalog prices before opening the database transaction.
-    for (const batch of chunks(options.spans, 32)) {
+    for (const batch of chunks([...groupedSpans.values()].flatMap((entries) => [...entries.values()]), 32)) {
       await Promise.all(batch.map(async ({ span }) => {
         const attributes = getSpanAttributeMap(span);
         if (attributes.has("mlflow.llm.cost") || telemetrySpanType(attributes) === "AGENT") return;
@@ -3282,7 +3283,8 @@ export class MlflowStore {
         now,
       ));
 
-      for (const [traceId, spans] of groupedSpans) {
+      for (const [traceId, entries] of groupedSpans) {
+        const spans = [...entries.values()];
         const lock = this.db.dialect === "sqlite" ? "" : " FOR UPDATE";
         const existing = await (this.db.prepare(`SELECT * FROM traces WHERE trace_id = ?${lock}`).get(traceId)) as TraceRow | undefined;
         if (existing !== undefined && existing.experiment_id !== experimentId) {
@@ -3299,33 +3301,25 @@ export class MlflowStore {
           throw invalidParameter("An OTLP trace cannot be associated with more than one run.");
         }
 
-        const initial = summarizeOtlpSpans(spans, options.runId);
-        await (this.db.prepare(`
-          INSERT OR IGNORE INTO traces (
-            trace_id, experiment_id, run_id, client_request_id, name, timestamp_ms,
-            execution_time_ms, status, request_preview, response_preview, creation_time, last_update_time
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          traceId,
-          experimentId,
-          options.runId ?? null,
-          initial.clientRequestId ?? null,
-          initial.name,
-          initial.timestampMs,
-          initial.executionTimeMs,
-          initial.status,
-          initial.requestPreview ?? null,
-          initial.responsePreview ?? null,
-          now,
-          now,
-        ));
+        // The foreign key needs a row before the first span. Derive the summary
+        // once, from the complete persisted trace inside this transaction.
+        if (existing === undefined) {
+          await this.db.prepare(`
+            INSERT OR IGNORE INTO traces (
+              trace_id, experiment_id, run_id, name, timestamp_ms, execution_time_ms, status, creation_time, last_update_time
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(traceId, experimentId, options.runId ?? null, spans[0]!.span.name, now, 0, "IN_PROGRESS", now, now);
+        }
 
+        // An updated span can remove a message. Keep independently supplied
+        // trace previews and rebuild values sourced from the old span index.
+        const preserved = await this.independentTracePreviews(existing);
         const insertSpan = this.db.prepare(`
           INSERT INTO trace_spans (
             trace_id, span_id, parent_span_id, name, span_type,
             start_time_unix_nano, end_time_unix_nano, status_code,
-            resource_attributes_json, scope_json, span_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            resource_attributes_json, scope_json, span_json, search_index_version
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(trace_id, span_id) DO UPDATE SET
             parent_span_id = excluded.parent_span_id,
             name = excluded.name,
@@ -3335,11 +3329,20 @@ export class MlflowStore {
             status_code = excluded.status_code,
             resource_attributes_json = excluded.resource_attributes_json,
             scope_json = excluded.scope_json,
-            span_json = excluded.span_json
+            span_json = excluded.span_json,
+            search_index_version = excluded.search_index_version
         `);
+        let sessionId: string | undefined;
+        let hasInput = false;
+        let hasOutput = false;
         for (const parsed of spans) {
           const span = parsed.span;
           const attributes = getSpanAttributeMap(span);
+          hasInput ||= attributes.has("gen_ai.input.messages");
+          hasOutput ||= attributes.has("gen_ai.output.messages");
+          if (sessionId === undefined) {
+            sessionId = telemetryString(attributes.get("session.id") ?? attributes.get("gen_ai.conversation.id")) || undefined;
+          }
           const spanType = telemetryString(attributes.get("mlflow.spanType")) ?? null;
           const translatedType = telemetrySpanType(attributes);
           if (translatedType !== null && translatedType !== spanType) {
@@ -3363,16 +3366,17 @@ export class MlflowStore {
             span.spanId,
             span.parentSpanId ?? null,
             span.name,
-            spanType,
+            translatedType,
             span.startTimeUnixNano.padStart(20, "0"),
             span.endTimeUnixNano.padStart(20, "0"),
             statusCode,
             JSON.stringify(parsed.resourceAttributes),
             JSON.stringify(parsed.scope),
             JSON.stringify(span),
+            1,
           ));
-          await indexSpanAttributes(this.db, traceId, span);
         }
+        await indexSpanAttributes(this.db, traceId, spans.map(({ span }) => span));
 
         const aggregate = await (this.db.prepare(`
           SELECT MIN(start_time_unix_nano) AS start_ns,
@@ -3399,9 +3403,16 @@ export class MlflowStore {
           scope: JSON.parse(fallbackRow.scope_json) as ParsedOtlpSpan["scope"],
         };
         const summary = summarizePersistedTrace(root, aggregate.start_ns, aggregate.end_ns, aggregate.has_error === 1, options.runId ?? existing?.run_id ?? undefined);
-        const sessionId = spans.map((item) => getSpanAttributeMap(item.span))
-          .map((attributes) => telemetryString(attributes.get("session.id") ?? attributes.get("gen_ai.conversation.id")))
-          .find((value) => value !== undefined && value.length > 0);
+        // Messages can arrive out of order. Use the same timestamp and ID
+        // order as getTrace, with explicit root inputs and outputs taking priority.
+        if (summary.requestPreview === undefined && (hasInput || existing?.request_preview != null)) {
+          const first = await this.traceMessagePreview(traceId, "input");
+          if (first !== undefined) summary.requestPreview = first;
+        }
+        if (summary.responsePreview === undefined && (hasOutput || existing?.response_preview != null)) {
+          const last = await this.traceMessagePreview(traceId, "output");
+          if (last !== undefined) summary.responsePreview = last;
+        }
         if (sessionId !== undefined) {
           if (sessionId.length > 250) throw invalidParameter("Session ID must be at most 250 characters.");
           const storedSession = await this.db.prepare(
@@ -3417,8 +3428,8 @@ export class MlflowStore {
             timestamp_ms = ?,
             execution_time_ms = ?,
             status = ?,
-            request_preview = COALESCE(?, request_preview),
-            response_preview = COALESCE(?, response_preview),
+            request_preview = ?,
+            response_preview = ?,
             last_update_time = ?
           WHERE trace_id = ?
         `).run(
@@ -3428,8 +3439,8 @@ export class MlflowStore {
           summary.timestampMs,
           summary.executionTimeMs,
           summary.status,
-          summary.requestPreview ?? null,
-          summary.responsePreview ?? null,
+          summary.requestPreview ?? preserved.request,
+          summary.responsePreview ?? preserved.response,
           now,
           traceId,
         ));
@@ -8261,6 +8272,43 @@ export class MlflowStore {
     return info;
   }
 
+  private async independentTracePreviews(row: TraceRow | undefined) {
+    const result = { request: row?.request_preview ?? null, response: row?.response_preview ?? null };
+    if (row === undefined || (result.request === null && result.response === null)) return result;
+    const root = await this.db.prepare(`
+      SELECT span_id FROM trace_spans WHERE trace_id = ?
+      ORDER BY CASE WHEN parent_span_id IS NULL THEN 0 ELSE 1 END, start_time_unix_nano, span_id LIMIT 1
+    `).get<{ span_id: string }>(row.trace_id);
+    if (!root) return result;
+    const sources = await this.db.prepare(`
+      SELECT DISTINCT attribute_key FROM trace_span_search_attributes
+      WHERE trace_id = ? AND (
+        ((key_hash = ? OR (span_id = ? AND key_hash = ?)) AND attribute_value = ?) OR
+        ((key_hash = ? OR (span_id = ? AND key_hash = ?)) AND attribute_value = ?)
+      )
+    `).all<{ attribute_key: string }>(
+      row.trace_id,
+      spanAttributeKeyHash("gen_ai.input.messages"), root.span_id, spanAttributeKeyHash("mlflow.spanInputs"), result.request,
+      spanAttributeKeyHash("gen_ai.output.messages"), root.span_id, spanAttributeKeyHash("mlflow.spanOutputs"), result.response,
+    );
+    for (const { attribute_key: key } of sources) {
+      if (key === "gen_ai.input.messages" || key === "mlflow.spanInputs") result.request = null;
+      if (key === "gen_ai.output.messages" || key === "mlflow.spanOutputs") result.response = null;
+    }
+    return result;
+  }
+
+  private async traceMessagePreview(traceId: string, side: "input" | "output"): Promise<string | undefined> {
+    const order = side === "input" ? "ASC" : "DESC";
+    const row = await this.db.prepare(`
+      SELECT a.attribute_value FROM trace_spans s
+      JOIN trace_span_search_attributes a ON a.trace_id = s.trace_id AND a.span_id = s.span_id
+      WHERE s.trace_id = ? AND a.key_hash = ?
+      ORDER BY s.start_time_unix_nano ${order}, s.span_id ${order} LIMIT 1
+    `).get<{ attribute_value: string }>(traceId, spanAttributeKeyHash(`gen_ai.${side}.messages`));
+    return row?.attribute_value;
+  }
+
   private async getTraceUsageSpans(traceId: string): Promise<TraceUsageSpan[]> {
     const hashes = traceUsageAttributeKeys.map(spanAttributeKeyHash);
     const rows = await this.db.prepare(`
@@ -8461,43 +8509,6 @@ interface TraceSummary {
   runId?: string;
 }
 
-function summarizeOtlpSpans(spans: ParsedOtlpSpan[], runId?: string): TraceSummary {
-  const starts = spans.map((item) => BigInt(item.span.startTimeUnixNano));
-  const ends = spans.map((item) => BigInt(item.span.endTimeUnixNano));
-  const start = starts.reduce((min, value) => value < min ? value : min);
-  const end = ends.reduce((max, value) => value > max ? value : max);
-  const hasError = spans.some((item) => item.span.status?.code === 2 || getSpanAttributeMap(item.span).has("error.type"));
-  const summary = summarizePersistedTrace(
-    selectTraceRoot(spans),
-    start.toString(),
-    end.toString(),
-    hasError,
-    runId,
-  );
-  const orderedAttributes = [...spans]
-    .sort((left, right) => {
-      const leftStart = BigInt(left.span.startTimeUnixNano);
-      const rightStart = BigInt(right.span.startTimeUnixNano);
-      return leftStart < rightStart ? -1 : leftStart > rightStart ? 1 : 0;
-    })
-    .map((item) => getSpanAttributeMap(item.span));
-
-  if (summary.requestPreview === undefined) {
-    const inputMessages = orderedAttributes
-      .find((attributes) => attributes.has("gen_ai.input.messages"))
-      ?.get("gen_ai.input.messages");
-    if (inputMessages !== undefined) summary.requestPreview = inputMessages;
-  }
-  if (summary.responsePreview === undefined) {
-    const outputMessages = [...orderedAttributes]
-      .reverse()
-      .find((attributes) => attributes.has("gen_ai.output.messages"))
-      ?.get("gen_ai.output.messages");
-    if (outputMessages !== undefined) summary.responsePreview = outputMessages;
-  }
-  return summary;
-}
-
 function summarizePersistedTrace(
   root: ParsedOtlpSpan,
   startNanos: string,
@@ -8539,10 +8550,6 @@ function summarizePersistedTrace(
   if (responsePreview !== undefined) summary.responsePreview = responsePreview;
   if (runId !== undefined) summary.runId = runId;
   return summary;
-}
-
-function selectTraceRoot(spans: ParsedOtlpSpan[]): ParsedOtlpSpan {
-  return spans.find((item) => item.span.parentSpanId === undefined) ?? spans[0]!;
 }
 
 function getSpanAttributeMap(span: OtlpSpan): Map<string, string> {

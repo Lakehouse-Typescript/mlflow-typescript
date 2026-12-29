@@ -12,6 +12,12 @@
 - Keep artifacts in a local directory or connect S3, Azure Blob Storage or Google Cloud Storage.
 - Iterate a directory by page and limit the total number of items returned.
 
+## Serve predictions
+
+- Send [Arrow record batches and tables](docs/guide.md#arrow-predictions) through the TypeScript model server.
+- Keep 64-bit IDs exact in stream and file responses. Project inputs by the model's signature.
+- Resolve application packages from an isolated download directory for each registered model.
+
 ## Manage long operations
 
 - Pass an abort signal to stop waiting for an artifact listing.
