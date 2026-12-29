@@ -1,5 +1,5 @@
 import { stringify as stringifyYaml } from "yaml";
-import type { ColumnSource } from "hyparquet-writer";
+import type { ParquetField } from "parquet-typescript";
 import type { MlflowTableData, MlflowTableRows } from "./types.js";
 
 export function serializeMlflowDictionary(
@@ -74,48 +74,65 @@ export function parseMlflowJsonTable(text: string): MlflowTableRows {
 
 export async function serializeMlflowParquetTable(table: MlflowTableRows): Promise<ArrayBuffer> {
   if (table.columns.length === 0) throw new TypeError("Parquet tables must contain at least one column.");
-  const columnData = table.columns.map((name) => makeParquetColumn(name, table.rows.map((row) => row[name])));
-  const { parquetWriteBuffer } = await import("hyparquet-writer");
-  return parquetWriteBuffer({ columnData });
+  const { writeParquet } = await import("parquet-typescript");
+  const columns = table.columns.map((name) => inferParquetColumn(name, table.rows));
+  const rows = table.rows.map((row) => Object.fromEntries(columns.map(({ field, json }) => {
+    const { name, type } = field;
+    const value = Object.hasOwn(row, name) ? row[name] : null;
+    if (value == null) return [name, null];
+    if (json) return [name, JSON.stringify(normalizeJsonValue(value))];
+    if (type === "timestamptz" && value instanceof Date) {
+      if (!Number.isFinite(value.valueOf())) throw new TypeError("Table values cannot contain an invalid Date.");
+      return [name, BigInt(value.valueOf()) * 1000n];
+    }
+    return [name, value];
+  })));
+  const bytes = writeParquet(columns.map(({ field }) => field), rows, { compression: "snappy" });
+  return bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+    ? bytes.buffer : Uint8Array.from(bytes).buffer;
 }
 
 export async function parseMlflowParquetTable(bytes: Uint8Array): Promise<MlflowTableRows> {
-  const file = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-  const [{ parquetReadObjects, parquetMetadata, parquetSchema }, { compressors }] = await Promise.all([
-    import("hyparquet"),
-    import("hyparquet-compressors"),
-  ]);
-  const metadata = parquetMetadata(file);
-  const columns = parquetSchema(metadata).children.map((column) => column.element.name);
-  const rows = await parquetReadObjects({ file, metadata, compressors, rowFormat: "object" });
-  return { columns, rows: rows.map((row) => ({ ...row })) };
+  const { readParquetLayout, readParquet } = await import("parquet-typescript");
+  const { tree } = await readParquetLayout(bytes);
+  const columns = tree.children.map(({ element }) => element.name);
+  const rows = await readParquet(bytes);
+  for (const { element } of tree.children) {
+    const { name, logical_type: logical, converted_type: converted } = element;
+    if (logical?.type === "DATE" || converted === "DATE") {
+      for (const row of rows) if (typeof row[name] === "number") row[name] = new Date(row[name] * 86400000);
+    } else if (logical?.type === "TIMESTAMP" || converted === "TIMESTAMP_MILLIS" || converted === "TIMESTAMP_MICROS") {
+      // The reader normalizes millisecond and microsecond columns to microseconds.
+      const scale = logical?.type === "TIMESTAMP" && logical.unit === "NANOS" ? 1000000n : 1000n;
+      for (const row of rows) {
+        const value = row[name];
+        if (typeof value === "bigint") row[name] = new Date(Number(value / scale - (value % scale < 0n ? 1n : 0n)));
+      }
+    }
+  }
+  return { columns, rows };
 }
 
-function makeParquetColumn(name: string, values: unknown[]): ColumnSource {
-  const presentValues = values.filter((value) => value !== null && value !== undefined);
-  if (presentValues.length === 0) return { name, data: values.map(() => null), type: "STRING" };
-
-  if (presentValues.every((value) => value instanceof Date)) {
-    return { name, data: values.map((value) => value === null || value === undefined ? null : value as Date), type: "TIMESTAMP" };
+function inferParquetColumn(name: string, rows: MlflowTableRows["rows"]): { field: ParquetField; json: boolean } {
+  let type: ParquetField["type"] | undefined;
+  for (const row of rows) {
+    const value = Object.hasOwn(row, name) ? row[name] : null;
+    if (value == null) continue;
+    const next = typeof value === "number"
+      ? Number.isInteger(value) && value >= -2147483648 && value <= 2147483647 && !Object.is(value, -0) ? "int" : "double"
+      : typeof value === "bigint" ? "long"
+        : typeof value === "boolean" ? "boolean"
+          : typeof value === "string" ? "string"
+            : value instanceof Date ? "timestamptz" : undefined;
+    if ((type === "int" && next === "double") || (type === "double" && next === "int")) {
+      type = "double";
+    } else if (!next || (type && type !== next)) {
+      return { field: { name, type: "string" }, json: true };
+    } else {
+      type = next;
+    }
   }
-  if (presentValues.every((value) => typeof value === "string")) {
-    return { name, data: values.map((value) => value === undefined ? null : value), type: "STRING" };
-  }
-  if (presentValues.every((value) => typeof value === "boolean")) {
-    return { name, data: values.map((value) => value === undefined ? null : value), type: "BOOLEAN" };
-  }
-  if (presentValues.every((value) => typeof value === "number")) {
-    return { name, data: values.map((value) => value === undefined ? null : value) };
-  }
-  if (presentValues.every((value) => typeof value === "bigint")) {
-    return { name, data: values.map((value) => value === undefined ? null : value as bigint), type: "INT64" };
-  }
-
-  return {
-    name,
-    data: values.map((value) => value === null || value === undefined ? null : JSON.stringify(normalizeJsonValue(value))),
-    type: "STRING",
-  };
+  return { field: { name, type: type ?? "string" }, json: false };
 }
 
 function collectColumns(rows: readonly Record<string, unknown>[]): string[] {
