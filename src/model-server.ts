@@ -7,6 +7,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import { parseDocument } from "yaml";
 import { MlflowClient } from "./client.js";
 import { arrowFile, arrowStream } from "./arrow-media.js";
+import { xgboostPredictor, type XGBoostLoader } from "./model-xgboost.js";
 import { arrowInvocation } from "./model-arrow.js";
 import { applyModelInputs, parseModelInputs, type ModelInputs } from "./model-inputs.js";
 import { applyModelParameters, parseModelParameters, type ModelParameters } from "./model-parameters.js";
@@ -56,6 +57,8 @@ export interface MlflowModelServerOptions {
   port?: number;
   bodyLimit?: number;
   logger?: boolean;
+  /** Use loadMlflowXGBoost from xgboost-typescript to serve the xgboost flavor in process. */
+  xgboost?: XGBoostLoader;
   pythonExecutable?: string;
   envManager?: MlflowModelEnvironmentManager;
   installMlflow?: boolean;
@@ -309,6 +312,7 @@ export class MlflowModelServer {
         envManagerValue,
         options.installMlflow ?? false,
         timeoutSeconds,
+        options.xgboost,
       );
       runtime = loaded.runtime;
       return new MlflowModelServer({ host, port, bodyLimit, logger, requestTimeoutMs, modelDirectory: loaded.modelDirectory }, loaded.runtime, temporaryModelDirectory);
@@ -332,12 +336,25 @@ export async function createMlflowModelServer(options: MlflowModelServerOptions)
   return await MlflowModelServer.create(options);
 }
 
+async function modelFilePath(root: string, path: unknown, field: string, label: string): Promise<string> {
+  if (typeof path !== "string" || path.trim().length === 0 || isAbsolute(path)) {
+    throw new TypeError(`${field} must be a relative module path.`);
+  }
+  const file = await realpath(resolve(root, path));
+  const within = relative(root, file);
+  if (within.length === 0 || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) {
+    throw new TypeError(`The ${label} must be inside the model directory.`);
+  }
+  return file;
+}
+
 async function loadMlflowModel(
   modelDirectory: string,
   pythonExecutable: string,
   envManager: MlflowModelEnvironmentManager,
   installMlflow: boolean,
   timeoutSeconds: number,
+  xgboost: XGBoostLoader | undefined,
 ): Promise<{ modelDirectory: string; runtime: MlflowModelRuntime }> {
   const root = await realpath(resolve(modelDirectory));
   const modelFile = await readFile(resolve(root, "MLmodel"), "utf8");
@@ -347,6 +364,18 @@ async function loadMlflowModel(
   }
   const metadata = asRecord(document.toJS(), "MLmodel must contain a YAML mapping at its root.");
   const flavors = asRecord(metadata.flavors, "MLmodel.flavors must contain a supported model flavor.");
+
+  if (xgboost !== undefined && flavors.xgboost !== undefined) {
+    if (installMlflow) throw new TypeError("Choose either the in-process XGBoost loader or installMlflow.");
+    const flavor = asRecord(flavors.xgboost, "MLmodel.flavors.xgboost must be a mapping.");
+    const modelClass = flavor.model_class === undefined ? "xgboost.core.Booster" : flavor.model_class;
+    if (typeof modelClass !== "string" || !modelClass.trim()) throw new TypeError("Expected an XGBoost model class.");
+    const path = await modelFilePath(root, flavor.data, "MLmodel.flavors.xgboost.data", "XGBoost model file");
+    const inputsSchema = parseModelInputs(metadata.signature);
+    const parameters = parseModelParameters(metadata.signature);
+    const predictor = xgboostPredictor(xgboost, await readFile(path), modelClass, inputsSchema);
+    return { modelDirectory: root, runtime: { kind: "typescript", predictor, version: packageVersion, parameters, inputsSchema } };
+  }
 
   if (flavors.python_function !== undefined || flavors.pyfunc !== undefined) {
     const server = await PythonModelScoringServer.start(root, pythonExecutable, envManager, installMlflow, timeoutSeconds);
@@ -361,16 +390,7 @@ async function loadMlflowModel(
   const parameters = parseModelParameters(metadata.signature);
   const inputsSchema = parseModelInputs(metadata.signature);
   const entryPoint = typeof flavor.entry_point === "string" ? flavor.entry_point : flavor.entryPoint;
-  if (typeof entryPoint !== "string" || entryPoint.trim().length === 0 || isAbsolute(entryPoint)) {
-    throw new TypeError("MLmodel.flavors.typescript.entry_point must be a relative module path.");
-  }
-
-  const entryPath = resolve(root, entryPoint);
-  const realEntryPath = await realpath(entryPath);
-  const relativeEntryPath = relative(root, realEntryPath);
-  if (relativeEntryPath.length === 0 || relativeEntryPath === ".." || relativeEntryPath.startsWith(`..${sep}`) || isAbsolute(relativeEntryPath)) {
-    throw new TypeError("The TypeScript model entry point must be inside the model directory.");
-  }
+  const realEntryPath = await modelFilePath(root, entryPoint, "MLmodel.flavors.typescript.entry_point", "TypeScript model entry point");
 
   const modelModule = await import(pathToFileURL(realEntryPath).href) as Record<string, unknown>;
   const moduleContext = { modelDirectory: root };
