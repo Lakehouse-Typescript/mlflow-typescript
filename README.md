@@ -2,7 +2,7 @@
 
 Track experiments and register models from Node.js. Connect the TypeScript client to your MLflow installation or start the included tracking server. In the web UI, you can compare training runs and inspect traces.
 
-Node.js 22.15+ · [`mlflow-typescript` on npm](https://www.npmjs.com/package/mlflow-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`mlflow-typescript` on npm](https://www.npmjs.com/package/mlflow-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -37,3 +37,9 @@ Choose [storage and image drivers](docs/tracking.md#optional-integrations) for A
 ## List a bounded directory
 
 Set `maxItems` on `iterateArtifacts` to cap the number of entries. [Control page size and timeouts](docs/tracking.md#list-a-bounded-directory) or follow the [tracking guide](docs/guide.md).
+
+## Command line
+
+Use `mlflow --help` for options and `mlflow --version` to check the installed version.
+
+With the tracking server running, use `mlflow doctor` to check the client settings and server connection. The [delivery model example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/feature-serving.md) records the training snapshot and serves two models through one registry alias.
