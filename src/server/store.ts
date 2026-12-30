@@ -3206,31 +3206,25 @@ export class MlflowStore {
       const hasRange = options.startStep !== undefined && options.endStep !== undefined;
       const sql = `
         WITH bucketed AS (
-          SELECT run_id, key, value, is_nan, timestamp, step, metric_id,
+          SELECT value, is_nan, timestamp, step, metric_id,
             NTILE(${limit}) OVER (ORDER BY step, timestamp, value, is_nan, metric_id) AS bucket,
             ROW_NUMBER() OVER (ORDER BY step DESC, timestamp DESC, value DESC, is_nan DESC, metric_id DESC) AS reverse_index
           FROM metrics
           WHERE run_id = ? AND key = ?${hasRange ? " AND step >= ? AND step <= ?" : ""}
         ), ranked AS (
-          SELECT run_id, key, value, is_nan, timestamp, step, metric_id, reverse_index,
+          SELECT metric_id, reverse_index,
             ROW_NUMBER() OVER (PARTITION BY bucket ORDER BY step, timestamp, value, is_nan, metric_id) AS bucket_index
           FROM bucketed
         )
-        SELECT run_id, key, value, is_nan, timestamp, step FROM ranked
-        WHERE bucket_index = 1 OR reverse_index = 1
-        ORDER BY step, timestamp, value, is_nan, metric_id
+        SELECT m.* FROM ranked r JOIN metrics m ON m.metric_id = r.metric_id
+        WHERE r.bucket_index = 1 OR r.reverse_index = 1
+        ORDER BY m.step, m.timestamp, m.value, m.is_nan, m.metric_id
       `;
       const values: unknown[] = [runId, metricKey];
       if (hasRange) values.push(options.startStep, options.endStep);
-      const result = await (this.db.prepare(sql).all(...values)) as Array<Pick<MetricRow, "run_id" | "key" | "value" | "is_nan" | "timestamp" | "step">>;
+      const result = await this.db.prepare(sql).all<MetricRow>(...values);
       if (result.length > limit) result.splice(result.length - 2, 1);
-      rows.push(...result.map((row) => ({
-        run_id: row.run_id,
-        key: row.key,
-        value: row.is_nan === true || row.is_nan === 1 ? Number.NaN : row.value,
-        timestamp: row.timestamp,
-        step: row.step,
-      })));
+      rows.push(...result.map((row) => ({ ...toMetric(row), run_id: row.run_id })));
     }
     return rows;
   }
@@ -7761,10 +7755,11 @@ export class MlflowStore {
   }
 
   private async toRun(row: RunRow): Promise<Run> {
+    // Look up the latest point once per key, even for runs with thousands of steps.
     const metrics = await (this.db.prepare(`
-      SELECT m.* FROM metrics m
-      WHERE m.run_id = ? AND m.metric_id = (
-        SELECT m2.metric_id FROM metrics m2 WHERE m2.run_id = m.run_id AND m2.key = m.key
+      SELECT m.* FROM (SELECT DISTINCT run_id, key FROM metrics WHERE run_id = ?) k
+      JOIN metrics m ON m.metric_id = (
+        SELECT m2.metric_id FROM metrics m2 WHERE m2.run_id = k.run_id AND m2.key = k.key
         ORDER BY m2.step DESC, m2.timestamp DESC, m2.value DESC, m2.metric_id DESC LIMIT 1
       ) ORDER BY m.key
     `).all(row.run_id)) as MetricRow[];

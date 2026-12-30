@@ -148,6 +148,39 @@ test("bulk metric intervals sample SQL buckets and preserve the final point", as
   assert.equal(invalid.status, 400);
 });
 
+test("sampled history retains the selected model, dataset and NaN value for each run", async () => {
+  const experiment = await client.createExperiment("sample provenance");
+  const ids = [];
+  const expected = [];
+  for (const split of ["validation", "test"]) {
+    const { info: { run_id: id } } = await client.createRun(experiment);
+    ids.push(id);
+    const metrics = Array.from({ length: 6 }, (_, step) => ({
+      key: "loss", timestamp: 100 + step, step, value: step === 2 ? Number.NaN : 1 / (step + 1),
+      model_id: `m-${split}-${step}`, dataset_name: split, dataset_digest: `digest-${step}`,
+    }));
+    await client.logBatch(id, { metrics });
+    for (const step of [2, 5]) expected.push({ ...metrics[step], run_id: id });
+  }
+  const options = { startStep: 2, endStep: 5, maxResults: 2 };
+  assert.deepEqual(await client.getMetricHistoryBulkInterval(ids, "loss", options), expected);
+});
+
+test("latest run metrics resolve step, timestamp, value and insertion ties within each key", async () => {
+  const experiment = await client.createExperiment("latest metric order");
+  const { info: { run_id: id } } = await client.createRun(experiment);
+  const other = await client.createRun(experiment);
+  const latest = { key: "loss", value: 3, timestamp: 100, step: 10, dataset_name: "test" };
+  const score = { key: "score", value: 1, timestamp: 1, step: 1 };
+  await client.logBatch(id, { metrics: [
+    { ...latest, dataset_name: "validation" }, latest,
+    { ...latest, value: 9, step: 9, timestamp: 101 },
+    { ...latest, value: 8, timestamp: 99 }, { ...latest, value: 2 }, score,
+  ] });
+  await client.logBatch(other.info.run_id, { metrics: [{ ...latest, step: 11 }] });
+  assert.deepEqual((await client.getRun(id)).data.metrics, [latest, score]);
+});
+
 test("repeated metric identities are idempotent across and within batches", async () => {
   const experiment = await client.createExperiment("metric identity");
   const { info: { run_id: id } } = await client.createRun(experiment);

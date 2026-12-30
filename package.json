@@ -62,7 +62,9 @@
   },
   "scripts": {
     "prepack": "npm run build -- --sourceMap false --declarationMap false",
-    "lint": "npm run lint:errors",
+    "lint": "node scripts/lint.mjs && npm run lint:errors",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "build": "npm run clean && tsc -p tsconfig.json",
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
@@ -84,6 +86,7 @@
     "mssql": "^12.8.4",
     "mysql2": "^3.26.6",
     "openai": "^7.74.1",
+    "oxlint": ">=1.95.0",
     "sharp": "^0.35.6",
     "typescript": "^7.0.2"
   },
