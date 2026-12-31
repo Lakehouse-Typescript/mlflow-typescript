@@ -19,7 +19,7 @@ import { otlpAttributeValue, parseOtlpJson, parseOtlpProtobuf, type ParsedOtlpSp
 import { invalidParameter, missingResource, MlflowServiceError } from "./service-error.js";
 import { compileTraceFilter, compileTraceOrderBy } from "./trace-filter.js";
 import { assessmentSearchValues, indexSpanAttributes, initializeTraceSearchIndex, spanAttributeKeyHash } from "./trace-search-index.js";
-import { aggregateTraceMetricSamples, normalizeTraceMetricQuery, type TraceMetricSample } from "./trace-metrics.js";
+import { normalizeTraceMetricQuery, TraceMetricAggregator, type NormalizedTraceMetricQuery } from "./trace-metrics.js";
 import { aggregateTraceCost, aggregateTraceUsage, extractSpanUsage, parseUsage, traceUsageAttributeKeys, type TraceUsageSpan } from "./trace-usage.js";
 import { telemetrySpanType, telemetryString } from "./trace-telemetry.js";
 import { ModelPriceCatalog } from "./model-pricing.js";
@@ -413,7 +413,10 @@ interface TraceSpanRow {
   span_json: string;
 }
 
-interface TraceMetricSpanRow extends TraceSpanRow {
+type TraceMetricRow = Pick<TraceRow, "trace_id" | "name" | "status" | "timestamp_ms" | "execution_time_ms">;
+
+interface TraceMetricSpanRow {
+  span_json?: string;
   trace_id: string;
   name: string;
   span_type: string | null;
@@ -3614,131 +3617,26 @@ export class MlflowStore {
       timeParameters.push(query.endTimeMs);
     }
     const timeWhere = timePredicates.length === 0 ? "" : ` AND ${timePredicates.join(" AND ")}`;
-    const traceRows = await (this.db.prepare(`
-      SELECT t.* FROM traces t
+    const traceRows = await this.db.prepare(`
+      SELECT t.trace_id, t.name, t.status, t.timestamp_ms, t.execution_time_ms FROM traces t
       WHERE ${experimentClause} AND (${traceFilter.sql})${timeWhere}
       ORDER BY t.timestamp_ms, t.trace_id
-    `).all(...query.experimentIds, ...traceFilter.parameters, ...timeParameters)) as TraceRow[];
-    const traceIds = traceRows.map((row) => row.trace_id);
-    const metadata = new Map<string, Map<string, string>>();
-    const spans = new Map<string, TraceMetricSpanRow[]>();
-    const needsSpans = query.viewType === "SPANS" ||
-      (query.viewType === "TRACES" && (isTokenTraceMetric(query.metricName) || query.metricName === "session_count"));
+    `).all<TraceMetricRow>(...query.experimentIds, ...traceFilter.parameters, ...timeParameters);
 
-    for (const ids of chunks(traceIds, 500)) {
-      const placeholders = ids.map(() => "?").join(", ");
-      const metadataRows = await (this.db.prepare(`
-        SELECT trace_id, key, value FROM trace_metadata WHERE trace_id IN (${placeholders})
-      `).all(...ids)) as Array<{ trace_id: string; key: string; value: string }>;
-      for (const row of metadataRows) {
-        const values = metadata.get(row.trace_id) ?? new Map<string, string>();
-        values.set(row.key, row.value);
-        metadata.set(row.trace_id, values);
-      }
-      if (needsSpans) {
-        const spanRows = await (this.db.prepare(`
-          SELECT trace_id, span_id, name, span_type, start_time_unix_nano, end_time_unix_nano,
-            status_code, span_json
-          FROM trace_spans WHERE trace_id IN (${placeholders})
-          ORDER BY trace_id, start_time_unix_nano, span_id
-        `).all(...ids)) as TraceMetricSpanRow[];
-        for (const row of spanRows) {
-          const values = spans.get(row.trace_id) ?? [];
-          values.push(row);
-          spans.set(row.trace_id, values);
-        }
+    const aggregator = new TraceMetricAggregator(query);
+    // Keep only one batch of related rows live. Preserve the original order of floating-point sums.
+    for (const rows of chunks(traceRows, 500)) {
+      const ids = rows.map((row) => row.trace_id);
+      const metadata = await loadTraceMetricMetadata(this.db, ids, query);
+      if (query.viewType === "TRACES") {
+        await addTraceMetrics(this.db, rows, metadata, query, aggregator);
+      } else if (query.viewType === "SPANS") {
+        await addSpanMetrics(this.db, ids, metadata, query, aggregator, entityFilters, spanCostMetric);
+      } else {
+        await addAssessmentMetrics(this.db, rows, query, aggregator, entityFilters);
       }
     }
-
-    const samples: TraceMetricSample[] = [];
-    if (query.viewType === "TRACES") {
-      for (const row of traceRows) {
-        const traceMetadata = metadata.get(row.trace_id) ?? new Map<string, string>();
-        const dimensions = traceMetricDimensions(row, traceMetadata);
-        const value = query.metricName === "trace_count"
-          ? 1
-          : query.metricName === "session_count"
-            ? undefined
-            : query.metricName === "latency"
-              ? row.execution_time_ms
-              : traceTokenMetricValue(query.metricName, traceMetadata, spans.get(row.trace_id) ?? []);
-        if (query.metricName === "session_count") {
-          const sessionId = traceMetadata.get("mlflow.trace.session") ?? traceMetadata.get("session.id") ??
-            (spans.get(row.trace_id) ?? []).map((span) => getSpanAttributeMap(JSON.parse(span.span_json) as OtlpSpan))
-              .map((attributes) => attributes.get("session.id") ?? attributes.get("gen_ai.conversation.id"))
-              .find((value) => value !== undefined && value.length > 0);
-          samples.push({ ...(sessionId === undefined ? {} : { sessionId }), timestampMs: row.timestamp_ms, dimensions });
-        } else {
-          samples.push({ ...(value === undefined ? {} : { value }), timestampMs: row.timestamp_ms, dimensions });
-        }
-      }
-    } else if (query.viewType === "SPANS") {
-      const traceById = new Map(traceRows.map((row) => [row.trace_id, row]));
-      for (const [traceId, traceSpans] of spans) {
-        const trace = traceById.get(traceId);
-        if (trace === undefined) continue;
-        const traceMetadata = metadata.get(traceId) ?? new Map<string, string>();
-        for (const span of traceSpans) {
-          const attributes = getSpanAttributeMap(JSON.parse(span.span_json) as OtlpSpan);
-          const status = span.status_code === 2 ? "ERROR" : span.status_code === 1 ? "OK" : "UNSET";
-          const modelName = traceModelName(attributes)?.slice(0, 500);
-          const modelProvider = traceModelProvider(attributes)?.slice(0, 500);
-          const spanType = span.span_type;
-          const entity: Record<string, string> = { name: span.name, status };
-          if (spanType !== null) entity.type = spanType;
-          if (modelName !== undefined) entity.model_name = modelName;
-          if (modelProvider !== undefined) entity.model_provider = modelProvider;
-          if (!entityFilters.every((filter) => matchesTraceMetricEntityFilter(filter, entity))) continue;
-          const startTimeMs = Number(BigInt(span.start_time_unix_nano) / 1_000_000n);
-          if (spanCostMetric && query.startTimeMs !== undefined && startTimeMs < query.startTimeMs) continue;
-          if (spanCostMetric && query.endTimeMs !== undefined && startTimeMs > query.endTimeMs) continue;
-          const value = spanMetricValue(query.metricName, span, attributes);
-          samples.push({
-            ...(value === undefined ? {} : { value }),
-            timestampMs: startTimeMs,
-            dimensions: {
-              span_name: entity.name,
-              span_type: spanType ?? undefined,
-              span_status: entity.status,
-              span_model_name: modelName,
-              span_model_provider: modelProvider,
-              gateway_caller: traceMetadata.get("mlflow.gateway.caller"),
-            },
-          });
-        }
-      }
-    } else {
-      const traceById = new Map(traceRows.map((row) => [row.trace_id, row]));
-      for (const ids of chunks(traceIds, 500)) {
-        const placeholders = ids.map(() => "?").join(", ");
-        const assessmentRows = await (this.db.prepare(`
-          SELECT trace_id, assessment_name, assessment_json, search_type FROM trace_assessments
-          WHERE valid = 1 AND trace_id IN (${placeholders})
-          ORDER BY trace_id, create_time, assessment_id
-        `).all(...ids)) as Array<{ trace_id: string; assessment_name: string; assessment_json: string; search_type: string }>;
-        for (const row of assessmentRows) {
-          const trace = traceById.get(row.trace_id);
-          if (trace === undefined) continue;
-          const assessment = JSON.parse(row.assessment_json) as Record<string, unknown>;
-          const type = row.search_type;
-          const rawValue = traceAssessmentValue(assessment);
-          const valueDimension = traceMetricDimensionValue(rawValue, type === "feedback");
-          const entity = { name: row.assessment_name, type };
-          if (!entityFilters.every((filter) => matchesTraceMetricEntityFilter(filter, entity))) continue;
-          const value = query.metricName === "assessment_count" ? 1 : traceAssessmentAggregate(rawValue);
-          samples.push({
-            ...(value === undefined ? {} : { value }),
-            timestampMs: trace.timestamp_ms,
-            dimensions: {
-              assessment_name: row.assessment_name,
-              ...(valueDimension === undefined ? {} : { assessment_value: valueDimension }),
-            },
-          });
-        }
-      }
-    }
-
-    return { data_points: aggregateTraceMetricSamples(query, samples) };
+    return { data_points: aggregator.results() };
   }
 
   async getTraceInfoV2(requestId: string): Promise<TraceInfoV2> {
@@ -10467,26 +10365,198 @@ function matchesTraceMetricEntityFilter(
   return entity[filter.key] === filter.value;
 }
 
-function traceMetricDimensions(row: TraceRow, metadata: Map<string, string>): Record<string, string | undefined> {
-  return {
-    trace_name: row.name,
-    trace_status: row.status,
-    gateway_caller: metadata.get("mlflow.gateway.caller"),
-  };
+type TraceTokenUsage = NonNullable<ReturnType<typeof parseUsage>>;
+
+interface TraceMetricMetadata {
+  caller?: string;
+  sessionId?: string;
+  usage?: TraceTokenUsage;
+}
+
+async function loadTraceMetricMetadata(
+  db: MlflowDatabase,
+  ids: string[],
+  query: NormalizedTraceMetricQuery,
+): Promise<Map<string, TraceMetricMetadata>> {
+  const keys: string[] = [];
+  if (query.dimensions.includes("gateway_caller")) { keys.push("mlflow.gateway.caller"); }
+  if (query.metricName === "session_count") { keys.push("mlflow.trace.session", "session.id"); }
+  if (isTokenTraceMetric(query.metricName)) { keys.push("mlflow.trace.tokenUsage"); }
+
+  const metadata = new Map<string, TraceMetricMetadata>();
+  if (keys.length === 0) { return metadata; }
+  const rows = await db.prepare(`
+    SELECT trace_id, key, value FROM trace_metadata
+    WHERE trace_id IN (${ids.map(() => "?").join(", ")}) AND key IN (${keys.map(() => "?").join(", ")})
+  `).all<{ trace_id: string; key: string; value: string }>(...ids, ...keys);
+  for (const row of rows) {
+    const entry = metadata.get(row.trace_id) ?? {};
+    switch (row.key) {
+      case "mlflow.gateway.caller": entry.caller = row.value; break;
+      case "mlflow.trace.session": entry.sessionId = row.value; break;
+      case "session.id": entry.sessionId ??= row.value; break;
+      case "mlflow.trace.tokenUsage": {
+        const usage = parseUsage(row.value);
+        if (usage !== undefined) { entry.usage = usage; }
+        break;
+      }
+    }
+    metadata.set(row.trace_id, entry);
+  }
+  return metadata;
+}
+
+async function addTraceMetrics(
+  db: MlflowDatabase,
+  rows: TraceMetricRow[],
+  metadata: Map<string, TraceMetricMetadata>,
+  query: NormalizedTraceMetricQuery,
+  aggregator: TraceMetricAggregator,
+): Promise<void> {
+  const sessions = query.metricName === "session_count";
+  if (sessions || isTokenTraceMetric(query.metricName)) {
+    const field = sessions ? "sessionId" : "usage";
+    const missing = rows.map((row) => row.trace_id).filter((id) => metadata.get(id)?.[field] === undefined);
+    if (missing.length > 0) {
+      await fillTraceMetricMetadata(db, missing, metadata, sessions);
+    }
+  }
+
+  for (const row of rows) {
+    const entry = metadata.get(row.trace_id);
+    const dimensions = { trace_name: row.name, trace_status: row.status, gateway_caller: entry?.caller };
+    if (sessions) {
+      if (entry?.sessionId !== undefined) {
+        aggregator.add({ sessionId: entry.sessionId, timestampMs: row.timestamp_ms, dimensions });
+      }
+      continue;
+    }
+    let value: number | undefined;
+    if (query.metricName === "trace_count") {
+      value = 1;
+    } else if (query.metricName === "latency") {
+      value = row.execution_time_ms;
+    } else {
+      value = entry?.usage?.[query.metricName as keyof TraceTokenUsage];
+    }
+    if (value !== undefined) {
+      aggregator.add({ value, timestampMs: row.timestamp_ms, dimensions });
+    }
+  }
+}
+
+async function fillTraceMetricMetadata(
+  db: MlflowDatabase,
+  ids: string[],
+  metadata: Map<string, TraceMetricMetadata>,
+  sessions: boolean,
+): Promise<void> {
+  const spans = await db.prepare(`
+    SELECT trace_id, span_json FROM trace_spans WHERE trace_id IN (${ids.map(() => "?").join(", ")})
+    ORDER BY trace_id, start_time_unix_nano, span_id
+  `).all<{ trace_id: string; span_json: string }>(...ids);
+  const usageSpans = new Map<string, TraceUsageSpan[]>();
+  for (const row of spans) {
+    if (sessions && metadata.get(row.trace_id)?.sessionId !== undefined) { continue; }
+    const span = JSON.parse(row.span_json) as OtlpSpan;
+    if (sessions) {
+      const attributes = getSpanAttributeMap(span);
+      const sessionId = attributes.get("session.id") ?? attributes.get("gen_ai.conversation.id");
+      if (sessionId !== undefined && sessionId.length > 0) {
+        metadata.set(row.trace_id, { ...metadata.get(row.trace_id), sessionId });
+      }
+    } else {
+      const values = usageSpans.get(row.trace_id) ?? [];
+      values.push(traceUsageSpan(span));
+      usageSpans.set(row.trace_id, values);
+    }
+  }
+  for (const [id, values] of usageSpans) {
+    const usage = aggregateTraceUsage(values);
+    if (usage !== undefined) { metadata.set(id, { ...metadata.get(id), usage }); }
+  }
+}
+
+async function addSpanMetrics(
+  db: MlflowDatabase,
+  ids: string[],
+  metadata: Map<string, TraceMetricMetadata>,
+  query: NormalizedTraceMetricQuery,
+  aggregator: TraceMetricAggregator,
+  filters: TraceMetricEntityFilter[],
+  spanCostMetric: boolean,
+): Promise<void> {
+  const needsModel = query.dimensions.includes("span_model_name");
+  const needsProvider = query.dimensions.includes("span_model_provider");
+  const needsJson = spanCostMetric || needsModel || needsProvider;
+  const spans = await db.prepare(`
+    SELECT trace_id, name, span_type, start_time_unix_nano, end_time_unix_nano, status_code${needsJson ? ", span_json" : ""}
+    FROM trace_spans WHERE trace_id IN (${ids.map(() => "?").join(", ")})
+    ORDER BY trace_id, start_time_unix_nano, span_id
+  `).all<TraceMetricSpanRow>(...ids);
+  const emptyAttributes = new Map<string, string>();
+  for (const span of spans) {
+    let status = "UNSET";
+    if (span.status_code === 2) { status = "ERROR"; }
+    if (span.status_code === 1) { status = "OK"; }
+    const entity: Record<string, string> = { name: span.name, status };
+    if (span.span_type !== null) { entity.type = span.span_type; }
+    if (!filters.every((filter) => matchesTraceMetricEntityFilter(filter, entity))) { continue; }
+    const startTimeMs = Number(BigInt(span.start_time_unix_nano) / 1_000_000n);
+    if (spanCostMetric && query.startTimeMs !== undefined && startTimeMs < query.startTimeMs) { continue; }
+    if (spanCostMetric && query.endTimeMs !== undefined && startTimeMs > query.endTimeMs) { continue; }
+    const attributes = span.span_json === undefined ? emptyAttributes : getSpanAttributeMap(JSON.parse(span.span_json) as OtlpSpan);
+    const value = spanMetricValue(query.metricName, span, attributes);
+    if (value === undefined) { continue; }
+    aggregator.add({
+      value,
+      timestampMs: startTimeMs,
+      dimensions: {
+        span_name: span.name,
+        span_type: span.span_type ?? undefined,
+        span_status: status,
+        span_model_name: needsModel ? traceModelName(attributes)?.slice(0, 500) : undefined,
+        span_model_provider: needsProvider ? traceModelProvider(attributes)?.slice(0, 500) : undefined,
+        gateway_caller: metadata.get(span.trace_id)?.caller,
+      },
+    });
+  }
+}
+
+async function addAssessmentMetrics(
+  db: MlflowDatabase,
+  rows: TraceMetricRow[],
+  query: NormalizedTraceMetricQuery,
+  aggregator: TraceMetricAggregator,
+  filters: TraceMetricEntityFilter[],
+): Promise<void> {
+  const timestamps = new Map(rows.map((row) => [row.trace_id, row.timestamp_ms]));
+  const needsDimension = query.dimensions.includes("assessment_value");
+  const needsJson = needsDimension || query.metricName === "assessment_value";
+  const assessments = await db.prepare(`
+    SELECT trace_id, assessment_name, search_type${needsJson ? ", assessment_json" : ""} FROM trace_assessments
+    WHERE valid = 1 AND trace_id IN (${rows.map(() => "?").join(", ")})
+    ORDER BY trace_id, create_time, assessment_id
+  `).all<{ trace_id: string; assessment_name: string; assessment_json?: string; search_type: string }>(...timestamps.keys());
+  for (const row of assessments) {
+    const entity = { name: row.assessment_name, type: row.search_type };
+    if (!filters.every((filter) => matchesTraceMetricEntityFilter(filter, entity))) { continue; }
+    const raw = row.assessment_json === undefined ? undefined : traceAssessmentValue(JSON.parse(row.assessment_json));
+    const value = query.metricName === "assessment_count" ? 1 : traceAssessmentAggregate(raw);
+    if (value === undefined) { continue; }
+    aggregator.add({
+      value,
+      timestampMs: timestamps.get(row.trace_id)!,
+      dimensions: {
+        assessment_name: row.assessment_name,
+        assessment_value: needsDimension ? traceMetricDimensionValue(raw, row.search_type === "feedback") : undefined,
+      },
+    });
+  }
 }
 
 function isTokenTraceMetric(metricName: string): boolean {
   return ["input_tokens", "output_tokens", "total_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].includes(metricName);
-}
-
-function traceTokenMetricValue(
-  metricName: string,
-  metadata: Map<string, string>,
-  spans: TraceMetricSpanRow[],
-): number | undefined {
-  const direct = parseUsage(metadata.get("mlflow.trace.tokenUsage"));
-  const usage = direct ?? aggregateTraceUsage(spans.map((row) => traceUsageSpan(JSON.parse(row.span_json) as OtlpSpan)));
-  return usage?.[metricName as keyof NonNullable<typeof usage>];
 }
 
 function traceUsageSpan(span: OtlpSpan): TraceUsageSpan {
