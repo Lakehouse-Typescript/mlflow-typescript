@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline";
+import { packageVersion } from "./version.js";
 import type { MlflowClient } from "./client.js";
 import type {
   ExperimentTag,
@@ -693,7 +694,7 @@ export async function runMlflowMcpServer(options: RunMlflowMcpServerOptions): Pr
   const enabledCategories = new Set(options.categories ?? categoriesFromEnvironment());
   const availableTools = tools.filter((tool) => enabledCategories.has(tool.category));
   const toolByName = new Map(availableTools.map((tool) => [tool.name, tool]));
-  const serverVersion = process.env.npm_package_version ?? "0.2.0";
+  const serverVersion = packageVersion();
   const lines = createInterface({ input, crlfDelay: Infinity });
 
   for await (const line of lines) {

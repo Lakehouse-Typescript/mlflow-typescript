@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createRequire } from "node:module";
+import { packageVersion } from "./version.js";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -77,8 +77,7 @@ function loadGlobalEnvironment(args: string[]): void {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   if (args.length === 1 && args[0] === "--version") {
-    const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
-    console.log(version);
+    console.log(packageVersion());
     return;
   }
   loadGlobalEnvironment(args);
