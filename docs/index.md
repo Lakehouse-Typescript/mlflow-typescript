@@ -1,5 +1,7 @@
 # MLflow TypeScript documentation
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](guide.md)
+
 The [user guide](guide.md) contains setup instructions and client examples.
 
 ## Server and storage

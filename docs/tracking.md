@@ -1,6 +1,8 @@
 # MLflow tracking and artifact storage
 
-[Quick start](../README.md) · [Log a training run](#log-a-training-run) · [Optional integrations](#optional-integrations) · [List a bounded directory](#list-a-bounded-directory)
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](guide.md)
+
+[Log a training run](#log-a-training-run) · [Optional integrations](#optional-integrations) · [List a bounded directory](#list-a-bounded-directory)
 
 ## Log a training run
 
@@ -48,8 +50,7 @@ closes the Python runtime when configured.
 
 Import `isMlflowError` from `mlflow-typescript` or `mlflow-typescript/errors`.
 `isMlflowError(error, 'RESOURCE_DOES_NOT_EXIST')` narrows `error.errorCode` to
-`'RESOURCE_DOES_NOT_EXIST'`. Pass several values to match any of them, or just
-`error` to match the class.
+`'RESOURCE_DOES_NOT_EXIST'`. Pass `error` alone to match the class. Pass several values to match any one of them.
 
 ## Development
 

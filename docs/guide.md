@@ -1,6 +1,6 @@
 # MLflow TypeScript
 
-[Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md)
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md)
 
 A standalone TypeScript implementation of MLflow with a REST server, SQLite, PostgreSQL, MySQL, or SQL Server metadata storage, local artifacts, a browser UI, and a Node.js client SDK for experiment tracking, model management, GenAI workflows, and AI Gateway requests.
 

@@ -2,11 +2,11 @@
 
 Track experiments and register models from Node.js. Connect the TypeScript client to your MLflow installation or start the included tracking server. In the web UI, you can compare training runs and inspect traces.
 
-Node.js 22.15+ · [`mlflow-typescript` on npm](https://www.npmjs.com/package/mlflow-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`mlflow-typescript` on npm](https://www.npmjs.com/package/mlflow-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/docs/guide.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-Start the tracking server in the directory where you want to keep your experiments.
+Start a tracking server and verify that its health endpoint returns `OK`. Choose a directory where you want to keep your experiments.
 
 ```sh
 npm install --global mlflow-typescript
@@ -40,13 +40,24 @@ Set `maxItems` on `iterateArtifacts` to cap the number of entries. [Control page
 
 ## Command line
 
-Use `mlflow --help` for options and `mlflow --version` to check the installed version.
+Run `mlflow --help` to see available options. Run `mlflow --version` to check the installed version.
 
 With the tracking server running, use `mlflow doctor` to check the client settings and server connection. The [delivery model example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/feature-serving.md) records the training snapshot and serves two models through one registry alias.
 
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `mlflow` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `mlflow`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `mlflow` from that project.
 
 ```sh
 npm install
