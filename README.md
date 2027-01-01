@@ -2,7 +2,7 @@
 
 Track experiments and register models from Node.js. Connect the TypeScript client to your MLflow installation or start the included tracking server. In the web UI, you can compare training runs and inspect traces.
 
-Node.js 22.15+ · [`mlflow-typescript` on npm](https://www.npmjs.com/package/mlflow-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`mlflow-typescript` on npm](https://www.npmjs.com/package/mlflow-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/mlflow-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -43,3 +43,15 @@ Set `maxItems` on `iterateArtifacts` to cap the number of entries. [Control page
 Use `mlflow --help` for options and `mlflow --version` to check the installed version.
 
 With the tracking server running, use `mlflow doctor` to check the client settings and server connection. The [delivery model example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/feature-serving.md) records the training snapshot and serves two models through one registry alias.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `mlflow` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/mlflow" --version
+```

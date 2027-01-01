@@ -1,4 +1,7 @@
 export { MlflowClient } from "./client.js";
+export type { MlflowNetworkSecurityOptions } from "./server/security.js";
+export type { MlflowModelEnvironmentManager } from "./python-model-worker.js";
+export type { MlflowS3ClientOptions } from "./s3-client.js";
 export {
   activeRun,
   configureMlflow,
@@ -340,6 +343,8 @@ export type {
   MlflowOnlineScorer,
   MlflowOnlineScoringConfig,
   NewTraceAssessment,
+  ModelMetric,
+  ModelParam,
   ModelVersion,
   ModelVersionTag,
   ModelInput,
@@ -347,6 +352,7 @@ export type {
   Page,
   Param,
   RegisteredModel,
+  RegisteredModelAlias,
   RegisteredModelTag,
   RegisterPromptOptions,
   Run,
@@ -391,6 +397,7 @@ export type {
   TraceAssessmentFeedback,
   TraceAssessmentSource,
   TraceAssessmentSourceType,
+  TraceAssessmentObject,
   TraceAssessmentValue,
   TraceMetadataEntry,
   TraceTag,
