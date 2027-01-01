@@ -1,4 +1,4 @@
-import type { RecordBatch, Table } from "arrow-typescript";
+import type { DataType, RecordBatch, Table } from "arrow-typescript";
 import { selectModelColumns, type ModelInputs } from "./model-inputs.js";
 import { arrowFile, localTable } from "./arrow-media.js";
 
@@ -8,10 +8,17 @@ function invalid(message: string): Error {
   return Object.assign(new Error(message), { statusCode: 400 });
 }
 
+type RunEncoded = { readonly kind: "runEndEncoded"; readonly fields: readonly [unknown, { readonly type: DataType }] };
+
+function valueKind(type: DataType | RunEncoded): string {
+  if (typeof type === "string") return type;
+  return type.kind === "runEndEncoded" ? valueKind(type.fields[1].type) : type.kind;
+}
+
 function validateColumn(table: Table, position: number, type: unknown): void {
   const { name, type: physical } = table.schema.fields[position]!;
   const expected = typeof type === "string" ? type : (type as { type: string }).type;
-  const kind = typeof physical === "string" ? physical : physical.kind;
+  const kind = valueKind(physical);
   if (kind === "null" || expected === "any") return;
 
   const integer = /^(?:u?int(?:8|16)|int32)$/.test(kind);

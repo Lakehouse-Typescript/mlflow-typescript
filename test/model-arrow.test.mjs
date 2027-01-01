@@ -146,3 +146,17 @@ test("the Arrow client accepts a batch or table, decodes JSON, and retains predi
   });
   await assert.rejects(invokeArrow(endpoint, input, { signal: AbortSignal.abort() }), { name: "AbortError" });
 });
+
+test("model serving checks the value type of Arrow runs", async t => {
+  const arrow = await import("arrow-typescript");
+  if (!("runEndEncoded" in arrow)) return t.skip("Requires Arrow run-end encoding");
+  const post = await serve(t, [{ name: "id", type: "long" }]);
+  const values = [id, id, null, id + 1n];
+  const runs = type => arrow.runEndEncoded("int32", type);
+  const table = tableFromArrays({ id: vectorFromArray(values, runs("int64")) });
+  const response = await post(tableToIPC(table, "stream"));
+  assert.equal(response.status, 200);
+  assert.deepEqual(tableFromIPC(new Uint8Array(await response.arrayBuffer())).getChild("id").toArray(), values);
+  const wrong = tableFromArrays({ id: vectorFromArray(["1", "1"], runs("utf8")) });
+  assert.equal((await post(tableToIPC(wrong, "file"), "file")).status, 400);
+});
