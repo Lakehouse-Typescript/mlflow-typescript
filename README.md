@@ -15,7 +15,7 @@ mlflow server
 
 Open the [tracking UI](http://127.0.0.1:5000). To check the server from a second terminal, run `curl http://127.0.0.1:5000/health`. You should see `OK`.
 
-The server saves metadata in `./mlflow.db` and artifacts in `./mlflow-artifacts` by default. To use port 5050 instead, start it with `mlflow server --port 5050`.
+The server saves metadata in `./mlflow.db` and artifacts in `./mlflow-artifacts` by default. To use port 5050, start it with `mlflow server --port 5050`.
 
 <a id="client-only"></a>
 

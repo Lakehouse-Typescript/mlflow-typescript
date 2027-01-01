@@ -118,7 +118,7 @@ Apply the current tracking and AI Gateway schema before starting a new server ve
 mlflow db upgrade postgresql://mlflow:password@localhost:5432/mlflow
 ```
 
-The command accepts SQLite, PostgreSQL, MySQL, and SQL Server backends. If the URI is omitted, it uses `MLFLOW_BACKEND_STORE_URI`, `MLFLOW_SERVER_DATABASE`, or a database-valued `MLFLOW_TRACKING_URI`; otherwise it uses `./mlflow.db`. It runs the same schema initialization as server startup without opening an HTTP listener or writing to the configured artifact store.
+The command accepts SQLite, PostgreSQL, MySQL, and SQL Server backends. If the URI is omitted, it uses `MLFLOW_BACKEND_STORE_URI`, `MLFLOW_SERVER_DATABASE`, or a database-valued `MLFLOW_TRACKING_URI`; otherwise it uses `./mlflow.db`. It runs the same schema initialization as server startup and leaves the HTTP listener closed and the configured artifact store unchanged.
 
 ## Migrate a FileStore
 
@@ -262,7 +262,7 @@ export const scorers = [
 ] satisfies readonly MlflowTraceEvaluationScorer[];
 ~~~
 
-Compile the module to JavaScript and pass it to the CLI. Use `--scorers` to select a subset; without it, every exported scorer runs:
+Compile the module to JavaScript and pass it to the CLI. Every exported scorer runs by default. Use `--scorers` to select a subset.
 
 ~~~sh
 mlflow traces evaluate --trace-ids <trace-id>,<another-trace-id> \
@@ -301,7 +301,7 @@ const localReportPath = await client.downloadArtifacts(runId, "reports");
 const table = await client.loadTable(experimentId, "metrics.json", { runIds: [runId], extraColumns: ["run_id"] });
 ~~~
 
-Inside `client.withRun(...)`, omit the run ID for text, dictionary, or table logging to use the active run. Table logging records the artifact in the run's `mlflow.loggedArtifacts` tag. `loadTable` combines matching tables from the experiment and returns their `columns` and `rows`; omit `runIds` to load all matching runs, and use `extraColumns` to include run fields such as `run_id`. File and directory helpers preserve their paths under the run artifact root; `downloadArtifacts` returns the local artifact path and uses a unique temporary directory when no destination is supplied. `client.getParentRun(runId)` retrieves a run's parent when one is recorded.
+Inside `client.withRun(...)`, omit the run ID for text, dictionary, or table logging to use the active run. Table logging records the artifact in the run's `mlflow.loggedArtifacts` tag. `loadTable` combines matching tables from the experiment and returns their `columns` and `rows`; omit `runIds` to load all matching runs, and use `extraColumns` to include run fields such as `run_id`. File and directory helpers preserve their paths under the run artifact root; `downloadArtifacts` returns the local artifact path and defaults to a unique temporary directory. `client.getParentRun(runId)` retrieves a run's parent when one is recorded.
 
 `client.getArtifactUri(runId, artifactPath?)` returns a run's artifact root or the absolute URI for a path beneath it. The fluent `getArtifactUri(artifactPath?)` uses the active run and starts one when needed.
 
@@ -311,7 +311,7 @@ The fluent `loadTable(artifactFile, options?)` reads a table across runs in the 
 
 `activeRun()` returns the current run. `lastActiveRun()` returns the current run when one is active, or the most recently completed run in the current async context.
 
-Set MLFLOW_TRACKING_URI to select the server and MLFLOW_WORKSPACE to select a workspace. The commands use the standard MLFLOW_TRACKING_TOKEN, MLFLOW_TRACKING_USERNAME, and MLFLOW_TRACKING_PASSWORD credentials. Downloads without --dst-path use a unique temporary directory and print the resulting local path.
+Set MLFLOW_TRACKING_URI to select the server and MLFLOW_WORKSPACE to select a workspace. The commands use the standard MLFLOW_TRACKING_TOKEN, MLFLOW_TRACKING_USERNAME, and MLFLOW_TRACKING_PASSWORD credentials. Downloads print the resulting local path and default to a unique temporary directory. Set `--dst-path` to choose another directory.
 
 ## Clean up deleted tracking data
 
@@ -842,7 +842,7 @@ const response = await client.invokeGateway(endpoint.name, {
 
 For Google Gemini, set the provider to `"gemini"` and save a Gemini API key as the provider secret. Gateway uses Google's official OpenAI-compatible API URL by default; set `auth_config.api_base` when you need a custom endpoint. Gemini chat and streaming requests use the Gateway invocation routes, and embeddings use the OpenAI-compatible embeddings route.
 
-Discover providers, model capabilities, pricing, and authentication fields with `listGatewaySupportedProviders()`, `listGatewaySupportedModels(provider)`, and `getGatewayProviderConfig(provider)`. `getGatewaySecretsConfig()` reports the server's secret-storage configuration. The bundled catalog works offline. Set `MLFLOW_MODEL_CATALOG_URI` to a catalog directory over HTTP, HTTPS, or `file://` to refresh model details, with the bundled data used when a provider catalog is unavailable. `MLFLOW_MODEL_CATALOG_CACHE_TTL` controls caching in seconds. Set `MLFLOW_GATEWAY_ALLOWED_PROVIDERS` to a comma-separated list to restrict discovery and invocation. Providers with an OpenAI-compatible API can use `auth_config.api_base` for their endpoint.
+Discover providers, model capabilities, pricing, and authentication fields with `listGatewaySupportedProviders()`, `listGatewaySupportedModels(provider)`, and `getGatewayProviderConfig(provider)`. `getGatewaySecretsConfig()` reports the server's secret-storage configuration. The bundled catalog works offline. Set `MLFLOW_MODEL_CATALOG_URI` to a catalog directory over HTTP, HTTPS, or `file://` to refresh model details, using the bundled data as a fallback during provider catalog outages. `MLFLOW_MODEL_CATALOG_CACHE_TTL` controls caching in seconds. Set `MLFLOW_GATEWAY_ALLOWED_PROVIDERS` to a comma-separated list to restrict discovery and invocation. Providers with an OpenAI-compatible API can use `auth_config.api_base` for their endpoint.
 
 Use `getJob(jobId)` and `cancelJob(jobId)` to read or cancel a prompt optimization job through MLflow's generic job API. The response includes status, progress, and the completed result.
 
@@ -1295,7 +1295,7 @@ await client.withTrace(experimentId, {
 
 The trace viewer shows links beside each span. Select a link to open its trace, or to scroll to the linked span when it belongs to the current trace.
 
-Fetch trace metadata for a batch without loading span payloads with `batchGetTraceInfos(traceIds, { experimentIds })`, or fetch complete traces with spans using `batchGetTraces(traceIds, { experimentIds })`. Single-trace reads can opt into partial span data with `getTrace(traceId, { allowPartial: true })`.
+Fetch just the trace metadata for a batch with `batchGetTraceInfos(traceIds, { experimentIds })`, or fetch complete traces with spans using `batchGetTraces(traceIds, { experimentIds })`. Single-trace reads can opt into partial span data with `getTrace(traceId, { allowPartial: true })`.
 
 ### Archive older trace spans
 
@@ -1338,7 +1338,7 @@ await client.clearTraceArchiveNow(experimentId);
 await client.setTraceArchivalRetention(experimentId, null);
 ```
 
-An archive-now request is processed on the next scheduler pass. The browser UI shows effective experiment retention and provides the same retention and archive-now controls. The server reloads the YAML file periodically and applies valid updates without a restart.
+An archive-now request is processed on the next scheduler pass. The browser UI shows effective experiment retention and provides the same retention and archive-now controls. The server reloads the YAML file periodically and applies valid updates while the server runs.
 
 Compare two trace filters over the same experiment scope with normalized pointwise mutual information:
 
@@ -1680,7 +1680,7 @@ const job = await client.getJob(detection.job_id);
 
 The returned run records findings and trace links. Use `cancelJob` to stop the invocation. Active runs retain a renewable lease across server instances, and interrupted runs are marked failed after their lease expires.
 
-Create persistent fixed-interval schedules to run the configured detector for an experiment. The first run starts after the selected interval; intervals range from one minute to one year. Schedules remain available after a server restart. When the server is unavailable for several intervals, it runs one catch-up detection and skips the remaining missed intervals. For Gateway-backed detection, set the schedule's `model` to the Gateway endpoint name.
+Create persistent fixed-interval schedules to run the configured detector for an experiment. The first run starts after the selected interval; intervals range from one minute to one year. Schedules remain available after a server restart. After an outage spanning several intervals, the server runs one catch-up detection and skips the remaining missed intervals. For Gateway-backed detection, set the schedule's `model` to the Gateway endpoint name.
 
 ```ts
 const schedule = await client.createIssueDetectionSchedule({
@@ -1713,7 +1713,7 @@ await client.setExperimentTag(experimentId, "mlflow.issueDetection.schedule", JS
 const nextFireTimeMs = await client.syncIssueDetectionScheduleState(experimentId);
 ```
 
-Direct model selections use `{ provider, model, secretId }`. A schedule without a model uses the server’s configured detector, or the default OpenAI model when the built-in detector is selected. The sync endpoint is also available at `/ajax-api/3.0/mlflow/issues/schedule/state`.
+Direct model selections use `{ provider, model, secretId }`. By default, a schedule uses the server’s configured detector, or the default OpenAI model when the built-in detector is selected. The sync endpoint is also available at `/ajax-api/3.0/mlflow/issues/schedule/state`.
 
 Authenticated installations retain the schedule editor’s authorization and recheck it before provider calls. Saving a schedule or syncing an imported schedule records the current editor’s access. Schedule state and checkpoints are maintained by the server.
 

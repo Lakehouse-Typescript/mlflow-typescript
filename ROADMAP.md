@@ -40,7 +40,7 @@
 ## Compatibility and operations
 
 - [x] Load dotenv files with the global `--env-file` option before command dispatch while preserving values already set in the shell.
-- [x] Upgrade the tracking and Gateway database schema from the CLI without binding a network port.
+- [x] Upgrade the tracking and Gateway database schema locally from the CLI, keeping network ports free.
 - [x] Manage experiments, runs, and traces from the CLI with lifecycle and trace archival controls, trace linking, tags, feedback, expectations, assessment lifecycle commands, trace evaluation with TypeScript scorers, field-selectable trace output, CSV export, paginated table or JSON searches, environment-based experiment selection, and workspace-aware authentication.
 
 - [x] Run local and Git MLflow Projects with typed parameter resolution, remote path downloads, storage directories, Python version selection, environment managers, tracking metadata, and run lifecycle updates.
@@ -65,7 +65,7 @@
 - [x] Support both GET and POST forms for latest registered-model versions.
 - [x] Serve MLflow REST routes through both `/api` and `/ajax-api` paths.
 - [x] Support MLflow GET forms for review-queue reads and prompt-optimization job search.
-- [x] Search prompt-optimization jobs across the workspace when no experiment filter is supplied.
+- [x] Search prompt-optimization jobs across the workspace by default and scope results with an experiment filter.
 - [x] Match MLflow run metric summary, filtering, and ordering by highest step, then timestamp and value.
 - [x] Preserve the deprecated MLflow `user_id` field when creating runs through REST and the TypeScript client.
 - [x] Include empty run input and output containers in run responses.
