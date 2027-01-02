@@ -1,4 +1,4 @@
-# MLflow TypeScript
+# MLflow TypeScript - Track ML experiments and manage a model registry
 
 Track experiments and register models from Node.js. Connect the TypeScript client to your MLflow installation or start the included tracking server. In the web UI, you can compare training runs and inspect traces.
 
